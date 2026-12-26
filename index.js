@@ -10,7 +10,7 @@ const port = process.env.PORT || 5000
 app.use(express.json());
 app.use(cors());
 
-const client = new MongoClient(`mongodb+srv://${process.env.DB_USER}:${DB_PASSWORD}@cluster0.7djuifb.mongodb.net/`);
+const client = new MongoClient(`mongodb+srv://${process.env.DB_USER}:${process.env.DB_PASSWORD}@cluster0.7djuifb.mongodb.net/`);
 
 export async function connectToMongoDB() {
     try {
