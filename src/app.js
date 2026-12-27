@@ -6,6 +6,7 @@ import userRoutes from "./module/user/route.js";
 import categoryRoutes from "./module/category/route.js";
 import packageRoutes from "./module/package/route.js";
 import uploadRoutes from "./module/upload/route.js";
+import bookingRoutes from "./module/booking/route.js";
 
 const app = express();
 
@@ -25,5 +26,6 @@ app.use("/users", userRoutes);
 app.use("/categories", categoryRoutes);
 app.use("/packages", packageRoutes);
 app.use("/uploads", uploadRoutes);
+app.use("/bookings", bookingRoutes);
 
 export default app;
