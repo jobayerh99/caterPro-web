@@ -8,7 +8,7 @@ import packageRoutes from "./module/package/route.js";
 import uploadRoutes from "./module/upload/route.js";
 import bookingRoutes from "./module/booking/route.js";
 import dashboardRoutes from "./module/dashboard/route.js";
-import paymentRoutes from "./module/payment/route.js";
+import paymentRoutes, { transactionRouter } from "./module/payment/route.js";
 
 const app = express();
 
@@ -30,6 +30,7 @@ app.use("/packages", packageRoutes);
 app.use("/uploads", uploadRoutes);
 app.use("/bookings", bookingRoutes);
 app.use("/dashboard", dashboardRoutes);
-app.use("/transactions", paymentRoutes);
+app.use("/payments", paymentRoutes);
+app.use("/transactions", transactionRouter);
 
 export default app;

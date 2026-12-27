@@ -2,22 +2,719 @@ import {
     getPaymentsFromDB,
     countPaymentsFromDB,
     getPaymentByIdFromDB,
+    getPaymentBySessionIdFromDB,
+    getPaidPaymentByBookingIdFromDB,
+    getPendingPaymentByBookingIdFromDB,
+    getLatestPaymentByBookingIdFromDB,
+    insertPendingPaymentInDB,
+    attachCheckoutSessionToPaymentInDB,
+    markPendingPaymentFailedInDB,
+    getBookingsInfoByIdsFromDB,
+    markPaymentAndBookingPaidInDB,
 } from "./model.js";
-import { getUsersPublicInfoFromDB } from "../booking/model.js";
+import { getBookingByIdFromDB, getUsersPublicInfoFromDB } from "../booking/model.js";
+import { getStripeClient, getTrustedClientURL } from "../../config/stripe.js";
 
 const PAYMENT_STATUSES = ["pending", "paid", "failed", "refunded"];
+const DEFAULT_PAGE_SIZE = 20;
+const MAX_PAGE_SIZE = 50;
+const ORPHAN_INIT_TIMEOUT_MS = 15000;
 
-// Read-only transaction listing for Admins (Phase 8). Creation and
-// verification of payment records belong exclusively to Phase 9 — this
-// module never writes payments and never marks anything paid.
+// Stripe zero-decimal and three-decimal currency exponents.
+// All other standard ISO currencies use 2 decimal places (or Intl fallback).
+const ZERO_DECIMAL_CURRENCIES = new Set([
+    "BIF", "CLP", "DJF", "GNF", "JPY", "KMF", "KRW", "MGA",
+    "PYG", "RWF", "UGX", "VND", "VUV", "XAF", "XOF", "XPF",
+]);
+const THREE_DECIMAL_CURRENCIES = new Set(["BHD", "JOD", "KWD", "OMR", "TND"]);
+
+function isValidId(id) {
+    return typeof id === "string" && /^[0-9a-fA-F]{24}$/.test(id);
+}
+
+function userIdOf(req) {
+    return req.user.sub || req.user.id;
+}
+
+function getCurrencyExponent(currency) {
+    const code = String(currency || "").trim().toUpperCase();
+    if (!/^[A-Z]{3}$/.test(code)) return null;
+    if (ZERO_DECIMAL_CURRENCIES.has(code)) return 0;
+    if (THREE_DECIMAL_CURRENCIES.has(code)) return 3;
+    try {
+        const resolved = new Intl.NumberFormat("en-US", {
+            style: "currency",
+            currency: code,
+        }).resolvedOptions();
+        return resolved.maximumFractionDigits ?? 2;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Converts a major-unit database amount (e.g. 125.50 USD) into Stripe's
+ * smallest currency unit (e.g. 12550 cents) using the currency exponent.
+ */
+function toMinorUnits(amount, currency) {
+    const exponent = getCurrencyExponent(currency);
+    if (exponent === null) {
+        return { error: "Unsupported payment currency" };
+    }
+    if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) {
+        return { error: "Invalid booking payment amount" };
+    }
+    const factor = 10 ** exponent;
+    const minor = Math.round(amount * factor);
+    if (!Number.isSafeInteger(minor) || minor < 1 || Math.abs(amount * factor - minor) > 1e-4) {
+        return { error: "Payment amount precision is invalid for this currency" };
+    }
+    return { minor, currency: String(currency).trim().toUpperCase() };
+}
+
+function parsePagination(query) {
+    const page = query.page === undefined ? 1 : Number(query.page);
+    let limit = query.limit === undefined ? DEFAULT_PAGE_SIZE : Number(query.limit);
+    if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1) {
+        return { error: "page and limit must be positive integers" };
+    }
+    limit = Math.min(limit, MAX_PAGE_SIZE);
+    return { data: { page, limit, skip: (page - 1) * limit } };
+}
+
+async function enrichPaymentsForList(payments, { includeCustomer = true, includeManager = true } = {}) {
+    if (!payments.length) return [];
+    const bookingIds = [...new Set(payments.map((p) => p.bookingId).filter(Boolean))];
+    const personIds = [
+        ...new Set(
+            payments
+                .flatMap((p) => [
+                    includeCustomer ? p.customerId : null,
+                    includeManager ? p.managerId : null,
+                ])
+                .filter(Boolean)
+        ),
+    ];
+
+    const [bookings, people] = await Promise.all([
+        getBookingsInfoByIdsFromDB(bookingIds),
+        getUsersPublicInfoFromDB(personIds),
+    ]);
+    const bookingById = new Map(bookings.map((b) => [String(b._id), b]));
+    const personById = new Map(people.map((u) => [String(u._id), u]));
+
+    return payments.map((payment) => {
+        const booking = bookingById.get(String(payment.bookingId));
+        const customer = personById.get(String(payment.customerId));
+        const manager = personById.get(String(payment.managerId));
+        return {
+            ...payment,
+            ...(includeCustomer
+                ? { customer: customer ? { name: customer.name, email: customer.email } : null }
+                : {}),
+            ...(includeManager
+                ? { manager: manager ? { name: manager.name } : null }
+                : {}),
+            booking: booking
+                ? {
+                      packageName: booking.packageSnapshot?.name || "Catering Package",
+                      eventDate: booking.eventDate,
+                      eventType: booking.eventType,
+                      guestCount: booking.guestCount,
+                  }
+                : null,
+        };
+    });
+}
+
+function handleStripeError(res, error, fallbackMessage) {
+    if (error?.statusCode && !error?.type) {
+        return res.status(error.statusCode).json({ message: error.message });
+    }
+    if (error?.type === "StripeInvalidRequestError" && error?.code === "resource_missing") {
+        return res.status(404).json({ message: "Stripe checkout session not found" });
+    }
+    if (error?.type === "StripeAuthenticationError") {
+        return res.status(503).json({ message: "Stripe authentication failed. Check server configuration." });
+    }
+    if (error?.type === "StripeConnectionError" || error?.type === "StripeAPIError") {
+        return res.status(502).json({ message: "Payment gateway is temporarily unavailable. Please try again." });
+    }
+    return res.status(500).json({ message: fallbackMessage });
+}
+
+/**
+ * Shared verified-session finalizer. Validates all Stripe session details
+ * against authoritative MongoDB Payment and Booking documents before updating
+ * Payment -> `paid` and Booking.paymentStatus -> `paid` (preserving
+ * booking.status === "completed").
+ */
+async function verifyAndFinalizeSession({ stripe, sessionId, customerId, fallbackEmail }) {
+    let session;
+    try {
+        session = await stripe.checkout.sessions.retrieve(sessionId, {
+            expand: ["payment_intent"],
+        });
+    } catch (error) {
+        return { errorStatus: error?.code === "resource_missing" ? 404 : 502, stripeError: error };
+    }
+
+    if (session.mode !== "payment") {
+        return { errorStatus: 400, errorMessage: "Invalid checkout session mode" };
+    }
+    if (session.status !== "complete" || session.payment_status !== "paid") {
+        return { errorStatus: 409, errorMessage: "Payment has not been completed on Stripe" };
+    }
+
+    const metaBookingId = session.metadata?.bookingId;
+    const metaCustomerId = session.metadata?.customerId;
+    const metaPaymentId = session.metadata?.paymentId;
+
+    if (!isValidId(metaBookingId) || !isValidId(metaCustomerId)) {
+        return { errorStatus: 400, errorMessage: "Checkout session is missing valid booking metadata" };
+    }
+    if (metaCustomerId !== customerId || session.client_reference_id !== metaBookingId) {
+        return { errorStatus: 403, errorMessage: "This payment session does not belong to your account" };
+    }
+
+    const payment = await getPaymentBySessionIdFromDB(session.id);
+    if (!payment) {
+        return { errorStatus: 404, errorMessage: "Matching payment record not found for this session" };
+    }
+    if (metaPaymentId && String(payment._id) !== metaPaymentId) {
+        return { errorStatus: 409, errorMessage: "Payment session mapping mismatch" };
+    }
+    if (payment.customerId !== customerId || payment.bookingId !== metaBookingId) {
+        return { errorStatus: 403, errorMessage: "Payment record does not match your account or booking" };
+    }
+
+    const booking = await getBookingByIdFromDB(payment.bookingId);
+    if (!booking) {
+        return { errorStatus: 404, errorMessage: "Associated booking not found" };
+    }
+    if (booking.customerId !== customerId) {
+        return { errorStatus: 403, errorMessage: "You do not own this booking" };
+    }
+    if (booking.status !== "completed") {
+        return { errorStatus: 409, errorMessage: "Booking must be completed before payment verification" };
+    }
+
+    // Idempotency: if this exact session already succeeded, return the saved result.
+    if (payment.paymentStatus === "paid" && booking.paymentStatus === "paid") {
+        return {
+            ok: true,
+            alreadyVerified: true,
+            payment,
+            booking: {
+                _id: String(booking._id),
+                status: booking.status,
+                paymentStatus: booking.paymentStatus,
+            },
+        };
+    }
+
+    const existingPaid = await getPaidPaymentByBookingIdFromDB(payment.bookingId);
+    if (existingPaid && String(existingPaid._id) !== String(payment._id)) {
+        return { errorStatus: 409, errorMessage: "A verified payment already exists for this booking" };
+    }
+
+    if (payment.paymentStatus !== "pending") {
+        return { errorStatus: 409, errorMessage: "This payment attempt is no longer active" };
+    }
+
+    // Validate amount and currency in minor units against authoritative MongoDB records.
+    const bookingCurrency = String(booking.currency || "USD").toUpperCase();
+    const paymentCurrency = String(payment.currency || "").toUpperCase();
+    const sessionCurrency = String(session.currency || "").toUpperCase();
+    const converted = toMinorUnits(booking.totalAmount, bookingCurrency);
+    if (converted.error) {
+        return { errorStatus: 409, errorMessage: converted.error };
+    }
+    if (
+        payment.amount !== booking.totalAmount ||
+        paymentCurrency !== bookingCurrency ||
+        sessionCurrency !== bookingCurrency ||
+        session.amount_total !== converted.minor
+    ) {
+        return { errorStatus: 409, errorMessage: "Payment amount or currency mismatch detected" };
+    }
+
+    const paymentIntentId =
+        typeof session.payment_intent === "string"
+            ? session.payment_intent
+            : session.payment_intent?.id || null;
+    const paymentMethod =
+        (typeof session.payment_intent === "object" &&
+            session.payment_intent?.payment_method_types?.[0]) ||
+        session.payment_method_types?.[0] ||
+        "card";
+    const customerEmail =
+        session.customer_details?.email ||
+        session.customer_email ||
+        fallbackEmail ||
+        payment.customerEmail ||
+        "";
+    const paidAt = new Date();
+
+    const outcome = await markPaymentAndBookingPaidInDB({
+        paymentId: String(payment._id),
+        bookingId: String(booking._id),
+        stripePaymentStatus: session.payment_status,
+        stripePaymentIntentId: paymentIntentId,
+        paymentMethod,
+        customerEmail,
+        paidAt,
+    });
+
+    if (outcome?.conflict === "payment_not_pending") {
+        const [latestPayment, latestBooking] = await Promise.all([
+            getPaymentByIdFromDB(String(payment._id)),
+            getBookingByIdFromDB(String(booking._id)),
+        ]);
+        if (latestPayment?.paymentStatus === "paid" && latestBooking?.paymentStatus === "paid") {
+            return {
+                ok: true,
+                alreadyVerified: true,
+                payment: latestPayment,
+                booking: {
+                    _id: String(latestBooking._id),
+                    status: latestBooking.status,
+                    paymentStatus: latestBooking.paymentStatus,
+                },
+            };
+        }
+        return { errorStatus: 409, errorMessage: "Payment status changed concurrently" };
+    }
+
+    const updatedPayment = await getPaymentByIdFromDB(String(payment._id));
+    return {
+        ok: true,
+        alreadyVerified: false,
+        payment: updatedPayment,
+        booking: {
+            _id: String(booking._id),
+            status: booking.status,
+            paymentStatus: "paid",
+        },
+    };
+}
+
+// ---------------- Customer Checkout & Verification (Phase 9) ----------------
+
+export async function createCheckoutSession(req, res) {
+    let insertedPaymentId = null;
+    let stripe;
+    try {
+        const { bookingId } = req.body || {};
+        if (!isValidId(bookingId)) {
+            return res.status(400).json({ message: "A valid bookingId is required" });
+        }
+
+        const customerId = userIdOf(req);
+        const booking = await getBookingByIdFromDB(bookingId);
+        // Never leak another customer's booking existence.
+        if (!booking || booking.customerId !== customerId) {
+            return res.status(404).json({ message: "Booking not found" });
+        }
+        if (booking.paymentStatus === "paid") {
+            return res.status(409).json({ message: "This booking has already been paid" });
+        }
+        if (booking.status !== "completed") {
+            return res.status(409).json({
+                message: "Payment is only allowed after the event is completed",
+            });
+        }
+
+        const converted = toMinorUnits(booking.totalAmount, booking.currency || "USD");
+        if (converted.error) {
+            return res.status(400).json({ message: converted.error });
+        }
+
+        stripe = getStripeClient();
+        const clientURL = getTrustedClientURL();
+
+        const existingPaid = await getPaidPaymentByBookingIdFromDB(bookingId);
+        if (existingPaid) {
+            return res.status(409).json({ message: "This booking has already been paid" });
+        }
+
+        // Check for an existing pending payment attempt on this booking.
+        const existingPending = await getPendingPaymentByBookingIdFromDB(bookingId);
+        if (existingPending) {
+            if (existingPending.stripeCheckoutSessionId) {
+                let existingSession;
+                try {
+                    existingSession = await stripe.checkout.sessions.retrieve(
+                        existingPending.stripeCheckoutSessionId
+                    );
+                } catch (err) {
+                    if (err?.code !== "resource_missing") {
+                        return handleStripeError(res, err, "Unable to verify active checkout session");
+                    }
+                }
+
+                if (
+                    existingSession &&
+                    existingSession.status === "open" &&
+                    existingSession.url &&
+                    (!existingSession.expires_at || existingSession.expires_at * 1000 > Date.now())
+                ) {
+                    return res.status(200).json({
+                        url: existingSession.url,
+                        sessionId: existingSession.id,
+                        paymentId: String(existingPending._id),
+                        reused: true,
+                    });
+                }
+
+                if (existingSession?.status === "complete" && existingSession?.payment_status === "paid") {
+                    await verifyAndFinalizeSession({
+                        stripe,
+                        sessionId: existingSession.id,
+                        customerId,
+                        fallbackEmail: req.user.email,
+                    });
+                    return res.status(409).json({
+                        message: "A completed payment already exists for this booking",
+                    });
+                }
+
+                // Expired or missing on Stripe: mark this attempt failed and allow retry.
+                await markPendingPaymentFailedInDB(
+                    String(existingPending._id),
+                    existingSession?.payment_status || "expired",
+                    "Checkout session expired"
+                );
+            } else {
+                const ageMs = Date.now() - new Date(existingPending.createdAt).getTime();
+                if (ageMs < ORPHAN_INIT_TIMEOUT_MS) {
+                    return res.status(409).json({
+                        message: "Checkout is already being initialized for this booking. Please wait a moment.",
+                    });
+                }
+                await markPendingPaymentFailedInDB(
+                    String(existingPending._id),
+                    "unpaid",
+                    "Incomplete checkout initialization"
+                );
+            }
+        }
+
+        // Reserve a single pending payment slot (protected by uniq_pending_booking index).
+        const now = new Date();
+        const paymentDoc = {
+            bookingId,
+            customerId,
+            managerId: booking.managerId,
+            packageId: booking.packageId,
+            amount: booking.totalAmount,
+            currency: converted.currency,
+            amountMinor: converted.minor,
+            paymentMethod: "card",
+            paymentStatus: "pending",
+            stripePaymentStatus: "unpaid",
+            stripeCheckoutSessionId: null,
+            stripePaymentIntentId: null,
+            customerEmail: req.user.email || "",
+            paidAt: null,
+            createdAt: now,
+        };
+
+        try {
+            const insertRes = await insertPendingPaymentInDB(paymentDoc);
+            insertedPaymentId = String(insertRes.insertedId);
+        } catch (err) {
+            if (err?.code === 11000) {
+                return res.status(409).json({
+                    message: "A payment request is already in progress for this booking",
+                });
+            }
+            throw err;
+        }
+
+        // Represent per-person snapshot pricing when exact in minor units;
+        // otherwise use totalMinor to guarantee zero rounding mismatch.
+        const perPersonMinor = toMinorUnits(booking.pricePerPerson, converted.currency);
+        const exactLineMath =
+            !perPersonMinor.error && perPersonMinor.minor * booking.guestCount === converted.minor;
+
+        const lineItem = exactLineMath
+            ? {
+                  price_data: {
+                      currency: converted.currency.toLowerCase(),
+                      unit_amount: perPersonMinor.minor,
+                      product_data: {
+                          name: booking.packageSnapshot?.name || "Catering Package",
+                          description: `${booking.eventType} · ${booking.guestCount} guests`,
+                      },
+                  },
+                  quantity: booking.guestCount,
+              }
+            : {
+                  price_data: {
+                      currency: converted.currency.toLowerCase(),
+                      unit_amount: converted.minor,
+                      product_data: {
+                          name: booking.packageSnapshot?.name || "Catering Package",
+                          description: `${booking.eventType} · ${booking.guestCount} guests`,
+                      },
+                  },
+                  quantity: 1,
+              };
+
+        let session;
+        try {
+            session = await stripe.checkout.sessions.create({
+                mode: "payment",
+                payment_method_types: ["card"],
+                customer_email: req.user.email || undefined,
+                client_reference_id: bookingId,
+                line_items: [lineItem],
+                metadata: {
+                    bookingId,
+                    paymentId: insertedPaymentId,
+                    customerId,
+                    managerId: booking.managerId,
+                    packageId: booking.packageId,
+                    guestCount: String(booking.guestCount),
+                    amount: String(booking.totalAmount),
+                    currency: converted.currency,
+                },
+                success_url: `${clientURL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+                cancel_url: `${clientURL}/payment/cancel?bookingId=${bookingId}`,
+            });
+        } catch (stripeErr) {
+            await markPendingPaymentFailedInDB(
+                insertedPaymentId,
+                "unpaid",
+                "Stripe session initialization failed"
+            ).catch(() => {});
+            return handleStripeError(res, stripeErr, "Failed to initialize Stripe checkout");
+        }
+
+        // Persist the Stripe Checkout Session ID before reporting success.
+        try {
+            const attachRes = await attachCheckoutSessionToPaymentInDB(insertedPaymentId, session.id);
+            if (attachRes.matchedCount === 0) {
+                throw new Error("Failed to link checkout session to payment record");
+            }
+        } catch {
+            // Expire orphaned Stripe session so it cannot be paid without a DB mapping.
+            await stripe.checkout.sessions.expire(session.id).catch(() => {});
+            await markPendingPaymentFailedInDB(
+                insertedPaymentId,
+                "unpaid",
+                "Database persistence failed for checkout session"
+            ).catch(() => {});
+            return res.status(500).json({ message: "Failed to persist checkout session" });
+        }
+
+        return res.status(200).json({
+            url: session.url,
+            sessionId: session.id,
+            paymentId: insertedPaymentId,
+            reused: false,
+        });
+    } catch (error) {
+        if (insertedPaymentId) {
+            await markPendingPaymentFailedInDB(
+                insertedPaymentId,
+                "unpaid",
+                "Checkout initialization error"
+            ).catch(() => {});
+        }
+        return handleStripeError(res, error, "Failed to create checkout session");
+    }
+}
+
+export async function verifyCheckoutSession(req, res) {
+    try {
+        const { sessionId } = req.body || {};
+        if (typeof sessionId !== "string" || !/^cs_[a-zA-Z0-9_]+$/.test(sessionId.trim())) {
+            return res.status(400).json({ message: "A valid Stripe sessionId is required" });
+        }
+
+        const stripe = getStripeClient();
+        const result = await verifyAndFinalizeSession({
+            stripe,
+            sessionId: sessionId.trim(),
+            customerId: userIdOf(req),
+            fallbackEmail: req.user.email,
+        });
+
+        if (result.stripeError) {
+            return handleStripeError(res, result.stripeError, "Failed to verify Stripe session");
+        }
+        if (result.errorStatus) {
+            return res.status(result.errorStatus).json({ message: result.errorMessage });
+        }
+
+        return res.status(200).json({
+            verified: true,
+            alreadyVerified: result.alreadyVerified,
+            message: result.alreadyVerified
+                ? "Payment was already verified"
+                : "Payment verified successfully",
+            payment: result.payment,
+            booking: result.booking,
+        });
+    } catch (error) {
+        if (error?.code === "BOOKING_NOT_ELIGIBLE") {
+            return res.status(409).json({ message: error.message });
+        }
+        return handleStripeError(res, error, "Failed to verify checkout payment");
+    }
+}
+
+export async function getBookingPaymentStatus(req, res) {
+    try {
+        const { bookingId } = req.params;
+        if (!isValidId(bookingId)) {
+            return res.status(404).json({ message: "Booking not found" });
+        }
+
+        const booking = await getBookingByIdFromDB(bookingId);
+        if (!booking) {
+            return res.status(404).json({ message: "Booking not found" });
+        }
+
+        const actorId = userIdOf(req);
+        const role = req.user.role;
+        const authorized =
+            role === "admin" ||
+            (role === "customer" && booking.customerId === actorId) ||
+            (role === "manager" && booking.managerId === actorId);
+        if (!authorized) {
+            return res.status(404).json({ message: "Booking not found" });
+        }
+
+        let payment =
+            (await getPaidPaymentByBookingIdFromDB(bookingId)) ||
+            (await getLatestPaymentByBookingIdFromDB(bookingId));
+
+        // Safe synchronization for pending Stripe sessions when booking is still unpaid.
+        if (
+            booking.status === "completed" &&
+            booking.paymentStatus !== "paid" &&
+            payment?.paymentStatus === "pending" &&
+            payment.stripeCheckoutSessionId
+        ) {
+            try {
+                const stripe = getStripeClient();
+                const session = await stripe.checkout.sessions.retrieve(payment.stripeCheckoutSessionId);
+                if (session.status === "expired") {
+                    await markPendingPaymentFailedInDB(
+                        String(payment._id),
+                        session.payment_status || "expired",
+                        "Checkout session expired"
+                    );
+                    payment = await getPaymentByIdFromDB(String(payment._id));
+                } else if (session.status === "complete" && session.payment_status === "paid") {
+                    const syncRes = await verifyAndFinalizeSession({
+                        stripe,
+                        sessionId: session.id,
+                        customerId: booking.customerId,
+                        fallbackEmail: payment.customerEmail,
+                    });
+                    if (syncRes.ok) {
+                        payment = syncRes.payment;
+                        booking.paymentStatus = "paid";
+                    }
+                }
+            } catch {
+                // Keep status endpoint resilient to temporary Stripe outages.
+            }
+        }
+
+        return res.status(200).json({
+            booking: {
+                _id: String(booking._id),
+                status: booking.status,
+                paymentStatus: booking.paymentStatus,
+                totalAmount: booking.totalAmount,
+                pricePerPerson: booking.pricePerPerson,
+                guestCount: booking.guestCount,
+                currency: booking.currency || "USD",
+            },
+            payment: payment || null,
+        });
+    } catch (error) {
+        return res.status(500).json({ message: "Failed to fetch booking payment status", error: error.message });
+    }
+}
+
+// ---------------- Role Payment History (Phase 9) ----------------
+
+export async function getMyPayments(req, res) {
+    try {
+        const { data: paging, error } = parsePagination(req.query);
+        if (error) return res.status(400).json({ message: error });
+
+        const { paymentStatus } = req.query;
+        if (paymentStatus !== undefined && !PAYMENT_STATUSES.includes(paymentStatus)) {
+            return res.status(400).json({ message: "Invalid payment status filter" });
+        }
+
+        const filter = { customerId: userIdOf(req) };
+        if (paymentStatus) filter.paymentStatus = paymentStatus;
+
+        const [total, payments] = await Promise.all([
+            countPaymentsFromDB(filter),
+            getPaymentsFromDB(filter, paging.skip, paging.limit),
+        ]);
+
+        res.status(200).json({
+            data: await enrichPaymentsForList(payments, { includeCustomer: false, includeManager: true }),
+            pagination: {
+                page: paging.page,
+                limit: paging.limit,
+                total,
+                totalPages: Math.ceil(total / paging.limit) || 0,
+            },
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to fetch your payments", error: error.message });
+    }
+}
+
+export async function getManagerPayments(req, res) {
+    try {
+        const { data: paging, error } = parsePagination(req.query);
+        if (error) return res.status(400).json({ message: error });
+
+        const { paymentStatus } = req.query;
+        if (paymentStatus !== undefined && !PAYMENT_STATUSES.includes(paymentStatus)) {
+            return res.status(400).json({ message: "Invalid payment status filter" });
+        }
+
+        const filter = { managerId: userIdOf(req) };
+        if (paymentStatus) filter.paymentStatus = paymentStatus;
+
+        const [total, payments] = await Promise.all([
+            countPaymentsFromDB(filter),
+            getPaymentsFromDB(filter, paging.skip, paging.limit),
+        ]);
+
+        res.status(200).json({
+            data: await enrichPaymentsForList(payments, { includeCustomer: true, includeManager: false }),
+            pagination: {
+                page: paging.page,
+                limit: paging.limit,
+                total,
+                totalPages: Math.ceil(total / paging.limit) || 0,
+            },
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to fetch manager payments", error: error.message });
+    }
+}
+
+// ---------------- Admin Transaction Ledger (Phase 8, preserved) ----------------
+
 export async function getAdminTransactions(req, res) {
     try {
-        const page = req.query.page === undefined ? 1 : Number(req.query.page);
-        let limit = req.query.limit === undefined ? 20 : Number(req.query.limit);
-        if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1) {
-            return res.status(400).json({ message: "page and limit must be positive integers" });
-        }
-        limit = Math.min(limit, 50);
+        const { data: paging, error } = parsePagination(req.query);
+        if (error) return res.status(400).json({ message: error });
 
         const { paymentStatus, search = "" } = req.query;
         if (paymentStatus !== undefined && !PAYMENT_STATUSES.includes(paymentStatus)) {
@@ -27,7 +724,10 @@ export async function getAdminTransactions(req, res) {
         const filter = {};
         if (paymentStatus) filter.paymentStatus = paymentStatus;
         if (search) {
-            const pattern = new RegExp(String(search).trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+            const pattern = new RegExp(
+                String(search).trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+                "i"
+            );
             filter.$or = [
                 { bookingId: pattern },
                 { customerId: pattern },
@@ -39,30 +739,16 @@ export async function getAdminTransactions(req, res) {
 
         const [total, payments] = await Promise.all([
             countPaymentsFromDB(filter),
-            getPaymentsFromDB(filter, (page - 1) * limit, limit),
+            getPaymentsFromDB(filter, paging.skip, paging.limit),
         ]);
 
-        const personIds = [...new Set(payments.flatMap((p) => [p.customerId, p.managerId].filter(Boolean)))];
-        const people = await getUsersPublicInfoFromDB(personIds);
-        const byId = new Map(people.map((p) => [String(p._id), p]));
-
-        const data = payments.map((payment) => ({
-            ...payment,
-            customer: byId.get(String(payment.customerId))
-                ? { name: byId.get(String(payment.customerId)).name, email: byId.get(String(payment.customerId)).email }
-                : null,
-            manager: byId.get(String(payment.managerId))
-                ? { name: byId.get(String(payment.managerId)).name }
-                : null,
-        }));
-
         res.status(200).json({
-            data,
+            data: await enrichPaymentsForList(payments, { includeCustomer: true, includeManager: true }),
             pagination: {
-                page,
-                limit,
+                page: paging.page,
+                limit: paging.limit,
                 total,
-                totalPages: Math.ceil(total / limit) || 0,
+                totalPages: Math.ceil(total / paging.limit) || 0,
             },
         });
     } catch (error) {
@@ -73,14 +759,18 @@ export async function getAdminTransactions(req, res) {
 export async function getAdminTransactionById(req, res) {
     try {
         const { id } = req.params;
-        if (!/^[0-9a-fA-F]{24}$/.test(id)) {
+        if (!isValidId(id)) {
             return res.status(404).json({ message: "Transaction not found" });
         }
         const payment = await getPaymentByIdFromDB(id);
         if (!payment) {
             return res.status(404).json({ message: "Transaction not found" });
         }
-        res.status(200).json(payment);
+        const [enriched] = await enrichPaymentsForList([payment], {
+            includeCustomer: true,
+            includeManager: true,
+        });
+        res.status(200).json(enriched);
     } catch (error) {
         res.status(500).json({ message: "Failed to fetch transaction", error: error.message });
     }

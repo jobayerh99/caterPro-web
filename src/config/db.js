@@ -39,3 +39,7 @@ export function getDB() {
 
     return database;
 }
+
+export function getMongoClient() {
+    return client;
+}
