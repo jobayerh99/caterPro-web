@@ -41,6 +41,40 @@ export function deletePackageInDB(id, managerId) {
     return packageCollection().deleteOne({ _id: new ObjectId(id), managerId });
 }
 
+// --- Public discovery (Phase 5) ---
+// Visibility is enforced in the MongoDB filter passed by the controller:
+// isAvailable + managerId in authorized-manager set + categoryId in
+// active-category set. Filtering/sorting/pagination all happen in MongoDB.
+
+export function getManagerIdsFromDB() {
+    return getDB().collection("user")
+        .find({ role: "manager" }, { projection: { _id: 1 } })
+        .toArray()
+        .then((users) => users.map((u) => String(u._id)));
+}
+
+export function getManagerPublicInfoFromDB(managerId) {
+    return getDB().collection("user").findOne(
+        { _id: new ObjectId(managerId), role: "manager" },
+        { projection: { name: 1, image: 1 } }
+    );
+}
+
+export function getPublicPackagesFromDB(filter, sort, skip, limit) {
+    return packageCollection().find(filter).sort(sort).skip(skip).limit(limit).toArray();
+}
+
+export function countPublicPackagesFromDB(filter) {
+    return packageCollection().countDocuments(filter);
+}
+
+export function getFeaturedPackagesFromDB(filter, limit = 8) {
+    // Deterministic rule: newest publicly available packages first
+    // (createdAt desc, _id desc as a stable tie-breaker). No fabricated
+    // "featured" flag or statistics are involved.
+    return packageCollection().find(filter).sort({ createdAt: -1, _id: -1 }).limit(limit).toArray();
+}
+
 export function countPackagesByCategoryIdFromDB(categoryId) {
     return packageCollection().countDocuments({ categoryId });
 }

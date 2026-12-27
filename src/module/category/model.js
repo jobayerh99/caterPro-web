@@ -17,6 +17,13 @@ export function getAllCategoriesFromDB() {
     return categoryCollection().find().sort({ createdAt: -1 }).toArray();
 }
 
+export function getCategoriesByIdsFromDB(ids) {
+    if (!ids.length) return Promise.resolve([]);
+    return categoryCollection()
+        .find({ _id: { $in: ids.map((id) => new ObjectId(id)) } })
+        .toArray();
+}
+
 export function getCategoryByIdFromDB(id) {
     return categoryCollection().findOne({ _id: new ObjectId(id) });
 }

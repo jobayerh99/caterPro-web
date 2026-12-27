@@ -7,8 +7,16 @@ import {
     updatePackageAvailabilityInDB,
     deletePackageInDB,
     countBookingsByPackageIdFromDB,
+    getManagerIdsFromDB,
+    getManagerPublicInfoFromDB,
+    getPublicPackagesFromDB,
+    countPublicPackagesFromDB,
+    getFeaturedPackagesFromDB,
 } from "./model.js";
-import { getCategoryByIdFromDB } from "../category/model.js";
+import {
+    getCategoryByIdFromDB,
+    getActiveCategoriesFromDB,
+} from "../category/model.js";
 
 function isValidPackageId(id) {
     return /^[0-9a-fA-F]{24}$/.test(id);
@@ -270,5 +278,196 @@ export async function deleteOwnPackage(req, res) {
         });
     } catch (error) {
         res.status(500).json({ message: "Failed to delete package", error: error.message });
+    }
+}
+
+// ---------------- Public discovery (Phase 5, no auth required) ----------------
+
+const MAX_PAGE_SIZE = 24;
+const DEFAULT_PAGE_SIZE = 9;
+
+function escapeRegExp(text) {
+    return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Build the shared public-visibility filter: available packages whose
+// manager is still an authorized manager and whose category is active.
+// Two small lookup queries feed the sets — no per-package queries (no N+1).
+async function buildPublicVisibility() {
+    const [managerIds, activeCategories] = await Promise.all([
+        getManagerIdsFromDB(),
+        getActiveCategoriesFromDB(),
+    ]);
+
+    return {
+        managerIds,
+        activeCategoryIds: activeCategories.map((c) => String(c._id)),
+        categoryById: new Map(activeCategories.map((c) => [String(c._id), c])),
+    };
+}
+
+function toPublicPackage(pkg, categoryById) {
+    // Never leak internal ownership fields in public responses.
+    const publicPackage = { ...pkg };
+    delete publicPackage.managerId;
+    delete publicPackage.managerEmail;
+    const category = categoryById.get(String(pkg.categoryId));
+    return { ...publicPackage, categoryName: category ? category.name : null };
+}
+
+function parseListQuery(query) {
+    const { search = "", category, minPrice, maxPrice, sort = "newest", page = "1", limit } = query;
+
+    let pageNumber = Number(page);
+    if (!Number.isInteger(pageNumber) || pageNumber < 1) {
+        return { error: "page must be a positive integer" };
+    }
+
+    let pageSize = limit === undefined ? DEFAULT_PAGE_SIZE : Number(limit);
+    if (!Number.isInteger(pageSize) || pageSize < 1) {
+        return { error: "limit must be a positive integer" };
+    }
+    pageSize = Math.min(pageSize, MAX_PAGE_SIZE);
+
+    let min = null;
+    let max = null;
+    if (minPrice !== undefined) {
+        min = Number(minPrice);
+        if (!Number.isFinite(min) || min < 0) return { error: "minPrice must be a non-negative number" };
+    }
+    if (maxPrice !== undefined) {
+        max = Number(maxPrice);
+        if (!Number.isFinite(max) || max < 0) return { error: "maxPrice must be a non-negative number" };
+    }
+    if (min !== null && max !== null && min > max) {
+        return { error: "minPrice cannot be greater than maxPrice" };
+    }
+
+    if (category !== undefined && !isValidPackageId(category)) {
+        return { error: "category must be a valid category ID" };
+    }
+
+    const sorts = {
+        "price-asc": { pricePerPerson: 1, _id: 1 },
+        "price-desc": { pricePerPerson: -1, _id: 1 },
+        newest: { createdAt: -1, _id: -1 },
+    };
+    if (!sorts[sort]) {
+        return { error: "sort must be price-asc, price-desc, or newest" };
+    }
+
+    return {
+        data: {
+            search: typeof search === "string" ? search.trim().slice(0, 100) : "",
+            category: category || null,
+            min,
+            max,
+            sort: sorts[sort],
+            page: pageNumber,
+            limit: pageSize,
+        },
+    };
+}
+
+export async function getPublicPackages(req, res) {
+    try {
+        const { data: params, error } = parseListQuery(req.query);
+        if (error) return res.status(400).json({ message: error });
+
+        const { managerIds, activeCategoryIds, categoryById } = await buildPublicVisibility();
+
+        const filter = {
+            isAvailable: true,
+            managerId: { $in: managerIds },
+            categoryId: { $in: activeCategoryIds },
+        };
+        if (params.search) {
+            filter.name = new RegExp(escapeRegExp(params.search), "i");
+        }
+        if (params.category) {
+            filter.categoryId = params.category;
+        }
+        if (params.min !== null || params.max !== null) {
+            filter.pricePerPerson = {};
+            if (params.min !== null) filter.pricePerPerson.$gte = params.min;
+            if (params.max !== null) filter.pricePerPerson.$lte = params.max;
+        }
+
+        const skip = (params.page - 1) * params.limit;
+        const [total, packages] = await Promise.all([
+            countPublicPackagesFromDB(filter),
+            getPublicPackagesFromDB(filter, params.sort, skip, params.limit),
+        ]);
+
+        res.status(200).json({
+            data: packages.map((pkg) => toPublicPackage(pkg, categoryById)),
+            pagination: {
+                page: params.page,
+                limit: params.limit,
+                total,
+                totalPages: Math.ceil(total / params.limit) || 0,
+            },
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to fetch packages", error: error.message });
+    }
+}
+
+export async function getFeaturedPackages(req, res) {
+    try {
+        const { managerIds, activeCategoryIds, categoryById } = await buildPublicVisibility();
+
+        const filter = {
+            isAvailable: true,
+            managerId: { $in: managerIds },
+            categoryId: { $in: activeCategoryIds },
+        };
+
+        const packages = await getFeaturedPackagesFromDB(filter, 8);
+
+        res.status(200).json(packages.map((pkg) => toPublicPackage(pkg, categoryById)));
+    } catch (error) {
+        res.status(500).json({ message: "Failed to fetch featured packages", error: error.message });
+    }
+}
+
+export async function getPublicPackageById(req, res) {
+    try {
+        const { id } = req.params;
+
+        if (!isValidPackageId(id)) {
+            return res.status(404).json({ message: "Package not found" });
+        }
+
+        const pkg = await getPackageByIdFromDB(id);
+
+        // Unavailable, missing, or wrongly-owned packages are all uniformly
+        // "not found" publicly — existence is never leaked.
+        if (!pkg || !pkg.isAvailable) {
+            return res.status(404).json({ message: "Package not found" });
+        }
+
+        const category = await getCategoryByIdFromDB(pkg.categoryId);
+        if (!category || !category.isActive) {
+            return res.status(404).json({ message: "Package not found" });
+        }
+
+        // Only public manager profile fields are exposed.
+        const manager = await getManagerPublicInfoFromDB(pkg.managerId);
+        if (!manager) {
+            return res.status(404).json({ message: "Package not found" });
+        }
+
+        const publicPackage = { ...pkg };
+        delete publicPackage.managerId;
+        delete publicPackage.managerEmail;
+
+        res.status(200).json({
+            ...publicPackage,
+            categoryName: category.name,
+            manager: { name: manager.name, image: manager.image || "" },
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to fetch package", error: error.message });
     }
 }
