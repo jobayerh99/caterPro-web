@@ -3,11 +3,15 @@ import cors from "cors";
 import { databaseMiddleware } from "./middleware/databaseMiddleware.js";
 import productRoutes from "./module/product/route.js";
 import userRoutes from "./module/user/route.js";
+import categoryRoutes from "./module/category/route.js";
+import packageRoutes from "./module/package/route.js";
+import uploadRoutes from "./module/upload/route.js";
 
 const app = express();
 
 app.use(cors());
-app.use(express.json());
+// 15mb leaves room for a base64 image (10 MB max, validated in the upload controller).
+app.use(express.json({ limit: "15mb" }));
 
 app.get("/", (req, res) => {
     res.send("Hello World from PH.. Modular Server");
@@ -18,5 +22,8 @@ app.use(databaseMiddleware);
 
 app.use("/products", productRoutes);
 app.use("/users", userRoutes);
+app.use("/categories", categoryRoutes);
+app.use("/packages", packageRoutes);
+app.use("/uploads", uploadRoutes);
 
 export default app;
