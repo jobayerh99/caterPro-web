@@ -9,9 +9,15 @@ import {
     getPublicPackages,
     getFeaturedPackages,
     getPublicPackageById,
+    getAdminPackages,
+    getAdminPackageById,
+    updateAdminPackage,
+    updateAdminPackageAvailability,
+    deleteAdminPackage,
 } from "./controller.js";
 import { verifyToken } from "../../middleware/verifyToken.js";
 import { verifyManager } from "../../middleware/verifyManager.js";
+import { verifyAdmin } from "../../middleware/verifyAdmin.js";
 
 const router = express.Router();
 
@@ -20,6 +26,11 @@ const router = express.Router();
 // Public discovery (Phase 5) — specific routes are registered before /:id.
 router.get("/", getPublicPackages);
 router.get("/featured", getFeaturedPackages);
+router.get("/admin", verifyToken, verifyAdmin, getAdminPackages);
+router.get("/admin/:id", verifyToken, verifyAdmin, getAdminPackageById);
+router.put("/admin/:id", verifyToken, verifyAdmin, updateAdminPackage);
+router.patch("/admin/:id/availability", verifyToken, verifyAdmin, updateAdminPackageAvailability);
+router.delete("/admin/:id", verifyToken, verifyAdmin, deleteAdminPackage);
 router.get("/manager", verifyToken, verifyManager, getOwnPackages);
 router.get("/manager/:id", verifyToken, verifyManager, getOwnPackageById);
 router.get("/:id", getPublicPackageById);

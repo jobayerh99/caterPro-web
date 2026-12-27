@@ -12,11 +12,17 @@ import {
     getPublicPackagesFromDB,
     countPublicPackagesFromDB,
     getFeaturedPackagesFromDB,
+    getAdminPackagesFromDB,
+    countAdminPackagesFromDB,
+    updatePackageByIdInDB,
+    deletePackageByIdFromDB,
 } from "./model.js";
 import {
     getCategoryByIdFromDB,
     getActiveCategoriesFromDB,
+    getCategoriesByIdsFromDB,
 } from "../category/model.js";
+import { getUsersPublicInfoFromDB } from "../booking/model.js";
 
 function isValidPackageId(id) {
     return /^[0-9a-fA-F]{24}$/.test(id);
@@ -469,5 +475,190 @@ export async function getPublicPackageById(req, res) {
         });
     } catch (error) {
         res.status(500).json({ message: "Failed to fetch package", error: error.message });
+    }
+}
+
+// ---------------- Admin moderation (Phase 8) ----------------
+
+function parseAdminPaging(query) {
+    const page = query.page === undefined ? 1 : Number(query.page);
+    let limit = query.limit === undefined ? 20 : Number(query.limit);
+    if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1) {
+        return { error: "page and limit must be positive integers" };
+    }
+    limit = Math.min(limit, 50);
+    return { data: { page, limit, skip: (page - 1) * limit } };
+}
+
+export async function getAdminPackages(req, res) {
+    try {
+        const { data: paging, error } = parseAdminPaging(req.query);
+        if (error) return res.status(400).json({ message: error });
+
+        const { search = "", category, manager, availability } = req.query;
+        const filter = {};
+        if (search) filter.name = new RegExp(escapeRegExp(String(search).trim().slice(0, 100)), "i");
+        if (category) {
+            if (!isValidPackageId(category)) return res.status(400).json({ message: "Invalid category filter" });
+            filter.categoryId = category;
+        }
+        if (manager) {
+            if (!isValidPackageId(manager)) return res.status(400).json({ message: "Invalid manager filter" });
+            filter.managerId = manager;
+        }
+        if (availability !== undefined) {
+            if (availability !== "available" && availability !== "unavailable") {
+                return res.status(400).json({ message: "availability must be available or unavailable" });
+            }
+            filter.isAvailable = availability === "available";
+        }
+
+        const [total, packages] = await Promise.all([
+            countAdminPackagesFromDB(filter),
+            getAdminPackagesFromDB(filter, paging.skip, paging.limit),
+        ]);
+
+        // Attach category + manager display info in batch (no N+1).
+        const [categories, managers] = await Promise.all([
+            getCategoriesByIdsFromDB([...new Set(packages.map((p) => p.categoryId))]),
+            getUsersPublicInfoFromDB([...new Set(packages.map((p) => p.managerId))]),
+        ]);
+        const categoryById = new Map(categories.map((c) => [String(c._id), c]));
+        const managerById = new Map(managers.map((m) => [String(m._id), m]));
+
+        res.status(200).json({
+            data: packages.map((pkg) => {
+                const safePkg = { ...pkg };
+                delete safePkg.managerEmail;
+                return {
+                    ...safePkg,
+                    categoryName: categoryById.get(String(pkg.categoryId))?.name || null,
+                    manager: managerById.get(String(pkg.managerId))
+                        ? { name: managerById.get(String(pkg.managerId)).name, image: managerById.get(String(pkg.managerId)).image || "" }
+                        : null,
+                };
+            }),
+            pagination: {
+                page: paging.page,
+                limit: paging.limit,
+                total,
+                totalPages: Math.ceil(total / paging.limit) || 0,
+            },
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to fetch packages", error: error.message });
+    }
+}
+
+export async function getAdminPackageById(req, res) {
+    try {
+        const { id } = req.params;
+        if (!isValidPackageId(id)) {
+            return res.status(404).json({ message: "Package not found" });
+        }
+
+        const pkg = await getPackageByIdFromDB(id);
+        if (!pkg) {
+            return res.status(404).json({ message: "Package not found" });
+        }
+
+        const [category, managers] = await Promise.all([
+            getCategoryByIdFromDB(pkg.categoryId),
+            getUsersPublicInfoFromDB([pkg.managerId]),
+        ]);
+        const safePkg = { ...pkg };
+        delete safePkg.managerEmail;
+        const manager = managers[0];
+
+        res.status(200).json({
+            ...safePkg,
+            categoryName: category ? category.name : null,
+            manager: manager ? { name: manager.name, image: manager.image || "" } : null,
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to fetch package", error: error.message });
+    }
+}
+
+export async function updateAdminPackage(req, res) {
+    try {
+        const { id } = req.params;
+        if (!isValidPackageId(id)) {
+            return res.status(400).json({ message: "Invalid Package ID" });
+        }
+        if (!req.body || typeof req.body !== "object" || Array.isArray(req.body)) {
+            return res.status(400).json({ message: "Valid update data is required" });
+        }
+
+        const { data, error } = await parsePackageData(req.body);
+        if (error) return res.status(400).json({ message: error });
+
+        data.updatedAt = new Date();
+        const result = await updatePackageByIdInDB(id, data);
+        if (result.matchedCount === 0) {
+            return res.status(404).json({ message: "Package not found" });
+        }
+
+        res.status(200).json({
+            success: true,
+            message: "Package updated successfully",
+            modifiedCount: result.modifiedCount,
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to update package", error: error.message });
+    }
+}
+
+export async function updateAdminPackageAvailability(req, res) {
+    try {
+        const { id } = req.params;
+        if (!isValidPackageId(id)) {
+            return res.status(400).json({ message: "Invalid Package ID" });
+        }
+        const { isAvailable } = req.body || {};
+        if (typeof isAvailable !== "boolean") {
+            return res.status(400).json({ message: "isAvailable (true/false) is required" });
+        }
+
+        const result = await updatePackageByIdInDB(id, { isAvailable, updatedAt: new Date() });
+        if (result.matchedCount === 0) {
+            return res.status(404).json({ message: "Package not found" });
+        }
+
+        res.status(200).json({
+            success: true,
+            message: isAvailable ? "Package made available" : "Package marked unavailable",
+            modifiedCount: result.modifiedCount,
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to update package availability", error: error.message });
+    }
+}
+
+export async function deleteAdminPackage(req, res) {
+    try {
+        const { id } = req.params;
+        if (!isValidPackageId(id)) {
+            return res.status(400).json({ message: "Invalid Package ID" });
+        }
+
+        const pkg = await getPackageByIdFromDB(id);
+        if (!pkg) {
+            return res.status(404).json({ message: "Package not found" });
+        }
+
+        // Same deletion-safe rule as manager delete: booking snapshots and
+        // references are preserved; referenced packages cannot be removed.
+        const bookingCount = await countBookingsByPackageIdFromDB(id);
+        if (bookingCount > 0) {
+            return res.status(409).json({
+                message: "Package cannot be deleted because bookings reference it",
+            });
+        }
+
+        await deletePackageByIdFromDB(id);
+        res.status(200).json({ success: true, message: "Package deleted successfully" });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to delete package", error: error.message });
     }
 }

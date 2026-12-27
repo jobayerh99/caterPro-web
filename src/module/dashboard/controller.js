@@ -3,7 +3,12 @@ import {
     getManagerBookingStatsFromDB,
     countPackagesByManagerFromDB,
     getRecentBookingsByCustomerFromDB,
+    getUserRoleCountsFromDB,
+    getAdminBookingAnalyticsFromDB,
+    getPopularCategoriesFromDB,
+    countAllPackagesFromDB,
 } from "./model.js";
+import { getCategoriesByIdsFromDB } from "../category/model.js";
 
 function userIdOf(req) {
     return req.user.sub || req.user.id;
@@ -72,5 +77,56 @@ export async function getManagerDashboard(req, res) {
         });
     } catch (error) {
         res.status(500).json({ message: "Failed to fetch dashboard", error: error.message });
+    }
+}
+
+export async function getAdminDashboard(req, res) {
+    try {
+        const [roleCounts, facetsList, totalPackages, popular] = await Promise.all([
+            getUserRoleCountsFromDB(),
+            getAdminBookingAnalyticsFromDB(),
+            countAllPackagesFromDB(),
+            getPopularCategoriesFromDB(),
+        ]);
+
+        const roles = {};
+        let totalUsers = 0;
+        for (const row of roleCounts) {
+            roles[row._id || "customer"] = row.count;
+            totalUsers += row.count;
+        }
+
+        const facets = facetsList[0] || { byStatus: [], totals: [], monthlyBookings: [], monthlyRevenue: [] };
+        const totals = facets.totals[0] || {};
+
+        // Resolve category names for popularity rows in one batch query.
+        const categories = await getCategoriesByIdsFromDB(popular.map((p) => p._id));
+        const categoryById = new Map(categories.map((c) => [String(c._id), c]));
+
+        res.status(200).json({
+            totalUsers,
+            totalCustomers: roles.customer || 0,
+            totalManagers: roles.manager || 0,
+            totalAdmins: roles.admin || 0,
+            totalPackages,
+            totalBookings: totals.totalBookings || 0,
+            pendingBookingRequests: statusCounts(facets).pending || 0,
+            completedEvents: totals.completedEvents || 0,
+            totalRevenueReceived: roundAmount(totals.totalRevenueReceived),
+            completedAwaitingPayment: totals.completedAwaitingPayment || 0,
+            bookingStatusDistribution: statusCounts(facets),
+            monthlyBookings: (facets.monthlyBookings || []).map((row) => ({ month: row._id, count: row.count })),
+            monthlyRevenue: (facets.monthlyRevenue || []).map((row) => ({
+                month: row._id,
+                amount: roundAmount(row.amount),
+            })),
+            popularCategories: popular.map((row) => ({
+                categoryId: row._id,
+                name: categoryById.get(String(row._id))?.name || "Unknown category",
+                packageCount: row.packageCount,
+            })),
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to fetch admin dashboard", error: error.message });
     }
 }

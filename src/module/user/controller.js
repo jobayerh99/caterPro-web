@@ -3,6 +3,10 @@ import {
     updateUserRoleInDB,
     getUserByIdFromDB,
     updateUserProfileInDB,
+    getUsersFilteredFromDB,
+    countUsersFromDB,
+    countActiveAdminsFromDB,
+    updateUserStatusInDB,
 } from "./model.js";
 
 const VALID_ROLES = ["customer", "manager", "admin"];
@@ -11,18 +15,61 @@ function isValidUserId(id) {
     return /^[0-9a-fA-F]{24}$/.test(id);
 }
 
+function toSafeUser(user) {
+    // Never expose password hashes or adapter internals over the API.
+    const safeUser = { ...user };
+    delete safeUser.password;
+    safeUser.isActive = user.isActive !== false;
+    return safeUser;
+}
+
 export async function getAllUsers(req, res) {
     try {
-        const users = await getAllUsersFromDB();
+        const { role, search = "", page, limit, status } = req.query;
+        const paginated = page !== undefined || limit !== undefined || search || role || status;
 
-        // Never expose password hashes or adapter internals over the API.
-        const safeUsers = users.map((user) => {
-            const safeUser = { ...user };
-            delete safeUser.password;
-            return safeUser;
+        // Legacy plain-array response when no admin-list params are given.
+        if (!paginated) {
+            const users = await getAllUsersFromDB();
+            return res.status(200).json(users.map(toSafeUser));
+        }
+
+        if (role !== undefined && !VALID_ROLES.includes(role)) {
+            return res.status(400).json({ message: "Invalid role filter" });
+        }
+        if (status !== undefined && status !== "active" && status !== "inactive") {
+            return res.status(400).json({ message: "status must be active or inactive" });
+        }
+        const pageNumber = page === undefined ? 1 : Number(page);
+        let pageSize = limit === undefined ? 20 : Number(limit);
+        if (!Number.isInteger(pageNumber) || pageNumber < 1 || !Number.isInteger(pageSize) || pageSize < 1) {
+            return res.status(400).json({ message: "page and limit must be positive integers" });
+        }
+        pageSize = Math.min(pageSize, 50);
+
+        const filter = {};
+        if (role) filter.role = role;
+        if (status === "active") filter.isActive = { $ne: false };
+        if (status === "inactive") filter.isActive = false;
+        if (search) {
+            const pattern = new RegExp(String(search).trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+            filter.$or = [{ name: pattern }, { email: pattern }];
+        }
+
+        const [total, users] = await Promise.all([
+            countUsersFromDB(filter),
+            getUsersFilteredFromDB(filter, (pageNumber - 1) * pageSize, pageSize),
+        ]);
+
+        res.status(200).json({
+            data: users.map(toSafeUser),
+            pagination: {
+                page: pageNumber,
+                limit: pageSize,
+                total,
+                totalPages: Math.ceil(total / pageSize) || 0,
+            },
         });
-
-        res.status(200).json(safeUsers);
     } catch (error) {
         res.status(500).json({ message: "Failed to fetch users", error: error.message });
     }
@@ -42,6 +89,23 @@ export async function updateUserRole(req, res) {
         // the public sign-up flow always defaults to "customer".
         if (!VALID_ROLES.includes(role)) {
             return res.status(400).json({ message: "Valid role is required (customer, manager, admin)" });
+        }
+
+        const target = await getUserByIdFromDB(id);
+        if (!target) {
+            return res.status(404).json({ message: "User not found" });
+        }
+
+        const actorId = req.user.sub || req.user.id;
+        if (actorId === id && role !== "admin") {
+            return res.status(409).json({ message: "Admins cannot change their own role" });
+        }
+        // The platform must always keep at least one active Admin.
+        if (target.role === "admin" && role !== "admin" && target.isActive !== false) {
+            const activeAdmins = await countActiveAdminsFromDB();
+            if (activeAdmins <= 1) {
+                return res.status(409).json({ message: "Cannot demote the last active Admin" });
+            }
         }
 
         const result = await updateUserRoleInDB(id, role);
@@ -91,6 +155,7 @@ function toPublicProfile(user) {
         businessDescription: user.businessDescription || "",
         businessAddress: user.businessAddress || "",
         businessImage: user.businessImage || "",
+        isActive: user.isActive !== false,
         createdAt: user.createdAt,
     };
 }
@@ -165,5 +230,50 @@ export async function updateMyProfile(req, res) {
         res.status(200).json(toPublicProfile(user));
     } catch (error) {
         res.status(500).json({ message: "Failed to update profile", error: error.message });
+    }
+}
+
+// ---------------- Admin account status (Phase 8) ----------------
+
+export async function updateUserStatus(req, res) {
+    try {
+        const { id } = req.params;
+        if (!isValidUserId(id)) {
+            return res.status(400).json({ message: "Invalid User ID" });
+        }
+
+        const { isActive } = req.body || {};
+        if (typeof isActive !== "boolean") {
+            return res.status(400).json({ message: "isActive (true/false) is required" });
+        }
+
+        const target = await getUserByIdFromDB(id);
+        if (!target) {
+            return res.status(404).json({ message: "User not found" });
+        }
+
+        const actorId = req.user.sub || req.user.id;
+        if (!isActive && actorId === id) {
+            return res.status(409).json({ message: "Admins cannot deactivate their own account" });
+        }
+        if (!isActive && target.role === "admin" && target.isActive !== false) {
+            const activeAdmins = await countActiveAdminsFromDB();
+            if (activeAdmins <= 1) {
+                return res.status(409).json({ message: "Cannot deactivate the last active Admin" });
+            }
+        }
+
+        const result = await updateUserStatusInDB(id, isActive);
+        if (result.matchedCount === 0) {
+            return res.status(404).json({ message: "User not found" });
+        }
+
+        res.status(200).json({
+            success: true,
+            message: isActive ? "Account activated successfully" : "Account deactivated successfully",
+            modifiedCount: result.modifiedCount,
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to update account status", error: error.message });
     }
 }

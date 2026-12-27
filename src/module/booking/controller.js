@@ -9,9 +9,12 @@ import {
     updateBookingStatusForCustomerFromDB,
     updateBookingStatusForManagerFromDB,
     getUsersPublicInfoFromDB,
+    getAdminBookingsFromDB,
+    countAdminBookingsFromDB,
 } from "./model.js";
-import { getPackageByIdFromDB } from "../package/model.js";
+import { getPackageByIdFromDB, getManagerPublicInfoFromDB } from "../package/model.js";
 import { getCategoryByIdFromDB } from "../category/model.js";
+import { getDB } from "../../config/db.js";
 
 const BOOKING_STATUSES = [
     "pending",
@@ -124,7 +127,7 @@ export async function createBooking(req, res) {
         }
 
         // Package visibility mirrors the public rules (Phase 5): available,
-        // active category, and an authorized (role=manager) manager account.
+        // active category, and an active authorized (role=manager) manager.
         const pkg = await getPackageByIdFromDB(packageId);
         if (!pkg || !pkg.isAvailable) {
             return res.status(404).json({ message: "Package not found" });
@@ -133,8 +136,8 @@ export async function createBooking(req, res) {
         if (!category || !category.isActive) {
             return res.status(404).json({ message: "Package not found" });
         }
-        const eligibleManagers = await getUsersPublicInfoFromDB([pkg.managerId]);
-        if (!eligibleManagers.length) {
+        const eligibleManager = await getManagerPublicInfoFromDB(pkg.managerId);
+        if (!eligibleManager) {
             return res.status(404).json({ message: "Package not found" });
         }
 
@@ -393,5 +396,87 @@ export async function updateBookingEventStatus(req, res) {
         res.status(200).json({ success: true, message: "Booking status updated successfully" });
     } catch (error) {
         res.status(500).json({ message: "Failed to update booking status", error: error.message });
+    }
+}
+
+// ---------------- Admin booking monitoring (Phase 8) ----------------
+
+const PAYMENT_STATUSES = ["pending", "paid", "failed", "refunded"];
+
+export async function getAdminBookings(req, res) {
+    try {
+        const { data: paging, error } = parsePagination(req.query);
+        if (error) return res.status(400).json({ message: error });
+
+        const { search = "", manager, customer, status, paymentStatus, dateFrom, dateTo } = req.query;
+        const filter = {};
+
+        if (status !== undefined) {
+            if (!BOOKING_STATUSES.includes(status)) return res.status(400).json({ message: "Invalid status filter" });
+            filter.status = status;
+        }
+        if (paymentStatus !== undefined) {
+            if (!PAYMENT_STATUSES.includes(paymentStatus)) return res.status(400).json({ message: "Invalid payment status filter" });
+            filter.paymentStatus = paymentStatus;
+        }
+        if (manager) {
+            if (!isValidId(manager)) return res.status(400).json({ message: "Invalid manager filter" });
+            filter.managerId = manager;
+        }
+        if (customer) {
+            if (!isValidId(customer)) return res.status(400).json({ message: "Invalid customer filter" });
+            filter.customerId = customer;
+        }
+        if (dateFrom || dateTo) {
+            filter.eventDate = {};
+            if (dateFrom) {
+                const from = new Date(dateFrom);
+                if (Number.isNaN(from.getTime())) return res.status(400).json({ message: "Invalid dateFrom" });
+                filter.eventDate.$gte = from.toISOString();
+            }
+            if (dateTo) {
+                const to = new Date(dateTo);
+                if (Number.isNaN(to.getTime())) return res.status(400).json({ message: "Invalid dateTo" });
+                // Include the whole to-day.
+                to.setUTCHours(23, 59, 59, 999);
+                filter.eventDate.$lte = to.toISOString();
+            }
+        }
+        if (search && !customer) {
+            // Customer-name search resolves matching customer ids first
+            // (one indexed-friendly query), then filters bookings by them.
+            const pattern = new RegExp(String(search).trim().slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+            const customers = await getDB().collection("user")
+                .find({ role: "customer", name: pattern }, { projection: { _id: 1 } })
+                .toArray();
+            filter.customerId = { $in: customers.map((c) => String(c._id)) };
+        }
+
+        const [total, bookings] = await Promise.all([
+            countAdminBookingsFromDB(filter),
+            getAdminBookingsFromDB(filter, paging.skip, paging.limit),
+        ]);
+
+        // Attach both parties' public info in one batch query.
+        const personIds = [...new Set(bookings.flatMap((b) => [b.customerId, b.managerId]))];
+        const people = await getUsersPublicInfoFromDB(personIds);
+        const byId = new Map(people.map((p) => [String(p._id), p]));
+
+        const data = bookings.map((booking) => ({
+            ...booking,
+            customer: byId.get(String(booking.customerId))
+                ? { name: byId.get(String(booking.customerId)).name, email: byId.get(String(booking.customerId)).email, image: byId.get(String(booking.customerId)).image || "" }
+                : null,
+            manager: byId.get(String(booking.managerId))
+                ? { name: byId.get(String(booking.managerId)).name, image: byId.get(String(booking.managerId)).image || "" }
+                : null,
+        }));
+
+        res.status(200).json({
+            data,
+            pagination: paginationResponse(total, paging.page, paging.limit),
+        });
+    } catch (error) {
+        res.status(500).json({ message: "Failed to fetch bookings", error: error.message });
     }
 }

@@ -1,4 +1,6 @@
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { ObjectId } from "mongodb";
+import { getDB } from "../config/db.js";
 
 let JWKS;
 
@@ -40,7 +42,31 @@ export async function verifyToken(req, res, next) {
             issuer: clientURL,
             audience: clientURL,
         });
-        req.user = payload;
+
+        // Backend authorization is authoritative: confirm the account still
+        // exists and is active, and refresh identity fields (role/email)
+        // from the database rather than trusting a possibly stale token.
+        const subjectId = payload.sub || payload.id;
+        if (!subjectId || !/^[0-9a-fA-F]{24}$/.test(String(subjectId))) {
+            return res.status(401).json({ message: "Invalid or expired token" });
+        }
+        const account = await getDB().collection("user").findOne(
+            { _id: new ObjectId(String(subjectId)) },
+            { projection: { role: 1, email: 1, name: 1, isActive: 1 } }
+        );
+        if (!account) {
+            return res.status(401).json({ message: "Invalid or expired token" });
+        }
+        if (account.isActive === false) {
+            return res.status(403).json({ message: "This account has been deactivated" });
+        }
+
+        req.user = {
+            ...payload,
+            role: account.role || payload.role,
+            email: account.email || payload.email,
+            name: account.name || payload.name,
+        };
         next();
     } catch (error) {
         console.error("JWT verification failed:", error.message);

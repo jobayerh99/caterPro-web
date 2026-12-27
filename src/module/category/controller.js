@@ -7,7 +7,7 @@ import {
     updateCategoryInDB,
     deleteCategoryFromDB,
 } from "./model.js";
-import { countPackagesByCategoryIdFromDB } from "../package/model.js";
+import { countPackagesByCategoryIdFromDB, getPackageCountsByCategoryFromDB } from "../package/model.js";
 
 function isValidCategoryId(id) {
     return /^[0-9a-fA-F]{24}$/.test(id);
@@ -84,8 +84,17 @@ export async function getActiveCategories(req, res) {
 
 export async function getAllCategories(req, res) {
     try {
-        const categories = await getAllCategoriesFromDB();
-        res.status(200).json(categories);
+        const [categories, counts] = await Promise.all([
+            getAllCategoriesFromDB(),
+            getPackageCountsByCategoryFromDB(),
+        ]);
+        const countByCategoryId = new Map(counts.map((row) => [String(row._id), row.count]));
+        res.status(200).json(
+            categories.map((category) => ({
+                ...category,
+                packageCount: countByCategoryId.get(String(category._id)) || 0,
+            }))
+        );
     } catch (error) {
         res.status(500).json({ message: "Failed to fetch categories", error: error.message });
     }

@@ -48,14 +48,14 @@ export function deletePackageInDB(id, managerId) {
 
 export function getManagerIdsFromDB() {
     return getDB().collection("user")
-        .find({ role: "manager" }, { projection: { _id: 1 } })
+        .find({ role: "manager", isActive: { $ne: false } }, { projection: { _id: 1 } })
         .toArray()
         .then((users) => users.map((u) => String(u._id)));
 }
 
 export function getManagerPublicInfoFromDB(managerId) {
     return getDB().collection("user").findOne(
-        { _id: new ObjectId(managerId), role: "manager" },
+        { _id: new ObjectId(managerId), role: "manager", isActive: { $ne: false } },
         { projection: { name: 1, image: 1 } }
     );
 }
@@ -75,8 +75,35 @@ export function getFeaturedPackagesFromDB(filter, limit = 8) {
     return packageCollection().find(filter).sort({ createdAt: -1, _id: -1 }).limit(limit).toArray();
 }
 
+// --- Admin moderation (Phase 8) ---
+
+export function getAdminPackagesFromDB(filter, skip, limit) {
+    return packageCollection().find(filter).sort({ createdAt: -1 }).skip(skip).limit(limit).toArray();
+}
+
+export function countAdminPackagesFromDB(filter) {
+    return packageCollection().countDocuments(filter);
+}
+
+export function updatePackageByIdInDB(id, updateData) {
+    return packageCollection().updateOne(
+        { _id: new ObjectId(id) },
+        { $set: updateData }
+    );
+}
+
+export function deletePackageByIdFromDB(id) {
+    return packageCollection().deleteOne({ _id: new ObjectId(id) });
+}
+
 export function countPackagesByCategoryIdFromDB(categoryId) {
     return packageCollection().countDocuments({ categoryId });
+}
+
+export function getPackageCountsByCategoryFromDB() {
+    return packageCollection()
+        .aggregate([{ $group: { _id: "$categoryId", count: { $sum: 1 } } }])
+        .toArray();
 }
 
 // Bookings arrive in Phase 6. Checking the (possibly empty) collection now

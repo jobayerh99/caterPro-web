@@ -56,6 +56,19 @@ export function countBookingsByManagerFromDB(managerId, status) {
     return bookingCollection().countDocuments(filter);
 }
 
+export function getAdminBookingsFromDB(filter, skip, limit) {
+    return bookingCollection()
+        .find(filter)
+        .sort({ createdAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .toArray();
+}
+
+export function countAdminBookingsFromDB(filter) {
+    return bookingCollection().countDocuments(filter);
+}
+
 export function getBookingByIdFromDB(id) {
     return bookingCollection().findOne({ _id: new ObjectId(id) });
 }
