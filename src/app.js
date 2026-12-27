@@ -9,6 +9,7 @@ import uploadRoutes from "./module/upload/route.js";
 import bookingRoutes from "./module/booking/route.js";
 import dashboardRoutes from "./module/dashboard/route.js";
 import paymentRoutes, { transactionRouter } from "./module/payment/route.js";
+import assistantRoutes from "./module/aiAssistant/route.js";
 
 const app = express();
 
@@ -32,5 +33,6 @@ app.use("/bookings", bookingRoutes);
 app.use("/dashboard", dashboardRoutes);
 app.use("/payments", paymentRoutes);
 app.use("/transactions", transactionRouter);
+app.use("/assistant", assistantRoutes);
 
 export default app;
