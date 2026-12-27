@@ -22,17 +22,21 @@ export function createBookingInDB(bookingData) {
     return bookingCollection().insertOne(bookingData);
 }
 
-export function getBookingsByCustomerFromDB(customerId, skip, limit) {
+export function getBookingsByCustomerFromDB(customerId, status, skip, limit) {
+    const filter = { customerId };
+    if (status) filter.status = status;
     return bookingCollection()
-        .find({ customerId })
+        .find(filter)
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
         .toArray();
 }
 
-export function countBookingsByCustomerFromDB(customerId) {
-    return bookingCollection().countDocuments({ customerId });
+export function countBookingsByCustomerFromDB(customerId, status) {
+    const filter = { customerId };
+    if (status) filter.status = status;
+    return bookingCollection().countDocuments(filter);
 }
 
 export function getBookingsByManagerFromDB(managerId, status, skip, limit) {

@@ -203,10 +203,15 @@ export async function getMyBookings(req, res) {
         const { data: paging, error } = parsePagination(req.query);
         if (error) return res.status(400).json({ message: error });
 
+        const { status } = req.query;
+        if (status !== undefined && !BOOKING_STATUSES.includes(status)) {
+            return res.status(400).json({ message: "Invalid booking status filter" });
+        }
+
         const customerId = userIdOf(req);
         const [total, bookings] = await Promise.all([
-            countBookingsByCustomerFromDB(customerId),
-            getBookingsByCustomerFromDB(customerId, paging.skip, paging.limit),
+            countBookingsByCustomerFromDB(customerId, status),
+            getBookingsByCustomerFromDB(customerId, status, paging.skip, paging.limit),
         ]);
 
         res.status(200).json({

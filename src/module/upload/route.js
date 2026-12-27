@@ -1,10 +1,11 @@
 import express from "express";
 import { uploadImage } from "./controller.js";
 import { verifyToken } from "../../middleware/verifyToken.js";
-import { verifyManager } from "../../middleware/verifyManager.js";
 
 const router = express.Router();
 
-router.post("/image", verifyToken, verifyManager, uploadImage);
+// Any authenticated user may upload (package images are further guarded
+// by the manager-only package APIs; profile images by profile ownership).
+router.post("/image", verifyToken, uploadImage);
 
 export default router;
