@@ -2,15 +2,18 @@ import { createRemoteJWKSet, jwtVerify } from "jose";
 
 let JWKS;
 
-function getJWKS() {
-    if (JWKS) return JWKS;
-
+function getClientURL() {
     if (!process.env.CLIENT_URL) {
         throw new Error("CLIENT_URL is not configured");
     }
 
-    const clientURL = process.env.CLIENT_URL.replace(/\/+$/, "");
-    JWKS = createRemoteJWKSet(new URL(`${clientURL}/api/auth/jwks`));
+    return process.env.CLIENT_URL.replace(/\/+$/, "");
+}
+
+function getJWKS() {
+    if (JWKS) return JWKS;
+
+    JWKS = createRemoteJWKSet(new URL(`${getClientURL()}/api/auth/jwks`));
     return JWKS;
 }
 
@@ -28,7 +31,15 @@ export async function verifyToken(req, res, next) {
     }
 
     try {
-        const { payload } = await jwtVerify(token, getJWKS());
+        // Verify signature via the Better Auth JWKS endpoint and pin the
+        // expected issuer/audience (both are the frontend origin, matching
+        // the JWT plugin configuration in caterPro-app/lib/auth.ts).
+        // Only this verified payload is trusted downstream as req.user.
+        const clientURL = getClientURL();
+        const { payload } = await jwtVerify(token, getJWKS(), {
+            issuer: clientURL,
+            audience: clientURL,
+        });
         req.user = payload;
         next();
     } catch (error) {

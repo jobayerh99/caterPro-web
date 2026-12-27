@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import { databaseMiddleware } from "./middleware/databaseMiddleware.js";
 import productRoutes from "./module/product/route.js";
+import userRoutes from "./module/user/route.js";
 
 const app = express();
 
@@ -16,5 +17,6 @@ app.get("/", (req, res) => {
 app.use(databaseMiddleware);
 
 app.use("/products", productRoutes);
+app.use("/users", userRoutes);
 
 export default app;
