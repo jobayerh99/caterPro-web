@@ -17,38 +17,88 @@ let indexesEnsured = false;
  * - At most one active `pending` payment per bookingId (prevents concurrent checkout races).
  * - Unique stripeCheckoutSessionId when present.
  */
+async function hasDuplicatePaymentKeys(collection, match, groupField) {
+    const duplicates = await collection
+        .aggregate([
+            { $match: match },
+            { $group: { _id: `$${groupField}`, n: { $sum: 1 } } },
+            { $match: { _id: { $ne: null }, n: { $gt: 1 } } },
+            { $group: { _id: null, duplicateGroups: { $sum: 1 } } },
+        ])
+        .toArray();
+    return (duplicates[0]?.duplicateGroups || 0) > 0;
+}
+
 export async function ensurePaymentIndexes() {
     if (indexesEnsured) return;
     const collection = paymentCollection();
-    await Promise.all([
-        collection.createIndex(
-            { bookingId: 1 },
-            {
+
+    // Pre-flight duplicate check: on a database that already contains records
+    // violating a partial-unique rule, createIndex would throw and (via
+    // databaseMiddleware) fail every request. Detect that first, skip only the
+    // offending unique index, log loudly, and keep serving traffic. The
+    // controller's atomic conditional updates still prevent duplicates.
+    const [paidDuplicates, pendingDuplicates, sessionDuplicates] = await Promise.all([
+        hasDuplicatePaymentKeys(collection, { paymentStatus: "paid" }, "bookingId"),
+        hasDuplicatePaymentKeys(collection, { paymentStatus: "pending" }, "bookingId"),
+        hasDuplicatePaymentKeys(collection, { stripeCheckoutSessionId: { $type: "string" } }, "stripeCheckoutSessionId"),
+    ]);
+
+    const indexSpecs = [
+        {
+            keys: { bookingId: 1 },
+            options: {
                 unique: true,
                 name: "uniq_paid_booking",
                 partialFilterExpression: { paymentStatus: "paid" },
-            }
-        ),
-        collection.createIndex(
-            { bookingId: 1 },
-            {
+            },
+            skip: paidDuplicates,
+            label: "uniq_paid_booking (duplicate paid payments exist)",
+        },
+        {
+            keys: { bookingId: 1 },
+            options: {
                 unique: true,
                 name: "uniq_pending_booking",
                 partialFilterExpression: { paymentStatus: "pending" },
-            }
-        ),
-        collection.createIndex(
-            { stripeCheckoutSessionId: 1 },
-            {
+            },
+            skip: pendingDuplicates,
+            label: "uniq_pending_booking (duplicate pending payments exist)",
+        },
+        {
+            keys: { stripeCheckoutSessionId: 1 },
+            options: {
                 unique: true,
                 name: "uniq_stripe_session",
                 partialFilterExpression: { stripeCheckoutSessionId: { $type: "string" } },
+            },
+            skip: sessionDuplicates,
+            label: "uniq_stripe_session (duplicate checkout session ids exist)",
+        },
+        { keys: { customerId: 1, createdAt: -1 }, options: {} },
+        { keys: { managerId: 1, createdAt: -1 }, options: {} },
+        { keys: { paymentStatus: 1, createdAt: -1 }, options: {} },
+    ];
+
+    for (const spec of indexSpecs) {
+        if (spec.skip) {
+            console.error(
+                `Payment index skipped: ${spec.label}. Resolve duplicates manually; creating it would fail.`
+            );
+            continue;
+        }
+        try {
+            await collection.createIndex(spec.keys, spec.options);
+        } catch (error) {
+            // Tolerate a duplicate-key race between the pre-check and creation;
+            // any other failure is a real initialization error.
+            if (error?.code === 11000 && spec.options?.unique) {
+                console.error(`Payment index skipped after race: ${spec.label}.`, error.message);
+                continue;
             }
-        ),
-        collection.createIndex({ customerId: 1, createdAt: -1 }),
-        collection.createIndex({ managerId: 1, createdAt: -1 }),
-        collection.createIndex({ paymentStatus: 1, createdAt: -1 }),
-    ]);
+            throw error;
+        }
+    }
     indexesEnsured = true;
 }
 

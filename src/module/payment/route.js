@@ -3,6 +3,7 @@ import {
     createCheckoutSession,
     verifyCheckoutSession,
     getBookingPaymentStatus,
+    syncBookingPayment,
     getMyPayments,
     getManagerPayments,
     getAdminTransactions,
@@ -19,6 +20,9 @@ const router = express.Router();
 router.post("/checkout-session", verifyToken, verifyCustomer, createCheckoutSession);
 router.post("/checkout-verify", verifyToken, verifyCustomer, verifyCheckoutSession);
 router.get("/booking/:bookingId/status", verifyToken, getBookingPaymentStatus);
+// Explicit state-changing reconciliation (expired-session cleanup / paid
+// finalization). The GET above is read-only and kept for compatibility.
+router.post("/booking/:bookingId/sync", verifyToken, syncBookingPayment);
 router.get("/my", verifyToken, verifyCustomer, getMyPayments);
 router.get("/manager", verifyToken, verifyManager, getManagerPayments);
 

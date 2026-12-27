@@ -82,7 +82,10 @@ function parsePagination(query) {
     return { data: { page, limit, skip: (page - 1) * limit } };
 }
 
-async function enrichPaymentsForList(payments, { includeCustomer = true, includeManager = true } = {}) {
+async function enrichPaymentsForList(
+    payments,
+    { includeCustomer = true, includeManager = true, includeCustomerEmail = false } = {}
+) {
     if (!payments.length) return [];
     const bookingIds = [...new Set(payments.map((p) => p.bookingId).filter(Boolean))];
     const personIds = [
@@ -107,10 +110,21 @@ async function enrichPaymentsForList(payments, { includeCustomer = true, include
         const booking = bookingById.get(String(payment.bookingId));
         const customer = personById.get(String(payment.customerId));
         const manager = personById.get(String(payment.managerId));
+        // Never expose the customer's email unless explicitly authorized
+        // (customer's own views and the Admin ledger). Manager views get the
+        // customer name only; the top-level customerEmail field is stripped too.
+        const { customerEmail, ...paymentWithoutEmail } = payment;
         return {
-            ...payment,
+            ...paymentWithoutEmail,
+            ...(includeCustomerEmail ? { customerEmail } : {}),
             ...(includeCustomer
-                ? { customer: customer ? { name: customer.name, email: customer.email } : null }
+                ? {
+                      customer: customer
+                          ? includeCustomerEmail
+                              ? { name: customer.name, email: customer.email }
+                              : { name: customer.name }
+                          : null,
+                  }
                 : {}),
             ...(includeManager
                 ? { manager: manager ? { name: manager.name } : null }
@@ -223,6 +237,7 @@ async function verifyAndFinalizeSession({ stripe, sessionId, customerId, fallbac
     }
 
     // Validate amount and currency in minor units against authoritative MongoDB records.
+    // Integer minor-unit comparison only — never float equality on major-unit amounts.
     const bookingCurrency = String(booking.currency || "USD").toUpperCase();
     const paymentCurrency = String(payment.currency || "").toUpperCase();
     const sessionCurrency = String(session.currency || "").toUpperCase();
@@ -230,8 +245,14 @@ async function verifyAndFinalizeSession({ stripe, sessionId, customerId, fallbac
     if (converted.error) {
         return { errorStatus: 409, errorMessage: converted.error };
     }
+    // Prefer the stored integer amountMinor; fall back to deriving it from the
+    // stored payment amount for legacy records created before amountMinor existed.
+    const paymentMinor = Number.isSafeInteger(payment.amountMinor)
+        ? { minor: payment.amountMinor }
+        : toMinorUnits(payment.amount, paymentCurrency);
     if (
-        payment.amount !== booking.totalAmount ||
+        paymentMinor.error ||
+        paymentMinor.minor !== converted.minor ||
         paymentCurrency !== bookingCurrency ||
         sessionCurrency !== bookingCurrency ||
         session.amount_total !== converted.minor
@@ -466,7 +487,10 @@ export async function createCheckoutSession(req, res) {
         try {
             session = await stripe.checkout.sessions.create({
                 mode: "payment",
-                payment_method_types: ["card"],
+                // Stripe API >= 2026-09-30 removed `payment_method_types` on
+                // Checkout Sessions; `allowed_payment_method_types` is the
+                // supported replacement for restricting to card only.
+                allowed_payment_method_types: ["card"],
                 customer_email: req.user.email || undefined,
                 client_reference_id: bookingId,
                 line_items: [lineItem],
@@ -566,7 +590,75 @@ export async function verifyCheckoutSession(req, res) {
     }
 }
 
+// Managers must never receive the customer's email address, even though they
+// are authorized to view payment status for their own bookings.
+function paymentForActor(payment, role) {
+    if (!payment || role !== "manager") return payment;
+    const rest = { ...payment };
+    delete rest.customerEmail;
+    return rest;
+}
+
+function bookingPaymentStatusBody(booking, payment, role) {
+    return {
+        booking: {
+            _id: String(booking._id),
+            status: booking.status,
+            paymentStatus: booking.paymentStatus,
+            totalAmount: booking.totalAmount,
+            pricePerPerson: booking.pricePerPerson,
+            guestCount: booking.guestCount,
+            currency: booking.currency || "USD",
+        },
+        payment: paymentForActor(payment, role) || null,
+    };
+}
+
 export async function getBookingPaymentStatus(req, res) {
+    try {
+        const { bookingId } = req.params;
+        if (!isValidId(bookingId)) {
+            return res.status(404).json({ message: "Booking not found" });
+        }
+
+        const booking = await getBookingByIdFromDB(bookingId);
+        if (!booking) {
+            return res.status(404).json({ message: "Booking not found" });
+        }
+
+        const actorId = userIdOf(req);
+        const role = req.user.role;
+        const authorized =
+            role === "admin" ||
+            (role === "customer" && booking.customerId === actorId) ||
+            (role === "manager" && booking.managerId === actorId);
+        if (!authorized) {
+            return res.status(404).json({ message: "Booking not found" });
+        }
+
+        const payment =
+            (await getPaidPaymentByBookingIdFromDB(bookingId)) ||
+            (await getLatestPaymentByBookingIdFromDB(bookingId));
+
+        // Read-only: this GET never mutates state. State-changing reconciliation
+        // with Stripe lives in POST /payments/booking/:bookingId/sync below.
+        return res.status(200).json(bookingPaymentStatusBody(booking, payment, role));
+    } catch (error) {
+        return res.status(500).json({ message: "Failed to fetch booking payment status", error: error.message });
+    }
+}
+
+/**
+ * POST /payments/booking/:bookingId/sync — explicit, authorized reconciliation
+ * of a pending Stripe Checkout Session with MongoDB (the state-changing half
+ * of the formerly side-effecting GET status endpoint). Response shape matches
+ * GET /payments/booking/:bookingId/status for API compatibility. Authorized
+ * actors: the owning customer, the booking's manager, or an Admin (uniform 404
+ * otherwise). Expired/missing sessions mark the pending attempt failed; a
+ * complete+paid session is finalized through the same verified path as
+ * checkout-verify (idempotent, amount/currency checked in minor units).
+ */
+export async function syncBookingPayment(req, res) {
     try {
         const { bookingId } = req.params;
         if (!isValidId(bookingId)) {
@@ -592,54 +684,62 @@ export async function getBookingPaymentStatus(req, res) {
             (await getPaidPaymentByBookingIdFromDB(bookingId)) ||
             (await getLatestPaymentByBookingIdFromDB(bookingId));
 
-        // Safe synchronization for pending Stripe sessions when booking is still unpaid.
         if (
             booking.status === "completed" &&
             booking.paymentStatus !== "paid" &&
             payment?.paymentStatus === "pending" &&
             payment.stripeCheckoutSessionId
         ) {
+            const stripe = getStripeClient();
+            let session;
             try {
-                const stripe = getStripeClient();
-                const session = await stripe.checkout.sessions.retrieve(payment.stripeCheckoutSessionId);
-                if (session.status === "expired") {
+                session = await stripe.checkout.sessions.retrieve(payment.stripeCheckoutSessionId);
+            } catch (err) {
+                if (err?.code === "resource_missing") {
                     await markPendingPaymentFailedInDB(
                         String(payment._id),
-                        session.payment_status || "expired",
-                        "Checkout session expired"
+                        "expired",
+                        "Checkout session not found on Stripe"
                     );
                     payment = await getPaymentByIdFromDB(String(payment._id));
-                } else if (session.status === "complete" && session.payment_status === "paid") {
-                    const syncRes = await verifyAndFinalizeSession({
-                        stripe,
-                        sessionId: session.id,
-                        customerId: booking.customerId,
-                        fallbackEmail: payment.customerEmail,
-                    });
-                    if (syncRes.ok) {
-                        payment = syncRes.payment;
-                        booking.paymentStatus = "paid";
-                    }
+                    return res.status(200).json(bookingPaymentStatusBody(booking, payment, role));
                 }
-            } catch {
-                // Keep status endpoint resilient to temporary Stripe outages.
+                return handleStripeError(res, err, "Unable to sync payment status with Stripe");
+            }
+
+            if (session.status === "expired") {
+                await markPendingPaymentFailedInDB(
+                    String(payment._id),
+                    session.payment_status || "expired",
+                    "Checkout session expired"
+                );
+                payment = await getPaymentByIdFromDB(String(payment._id));
+            } else if (session.status === "complete" && session.payment_status === "paid") {
+                const syncRes = await verifyAndFinalizeSession({
+                    stripe,
+                    sessionId: session.id,
+                    customerId: booking.customerId,
+                    fallbackEmail: payment.customerEmail,
+                });
+                if (syncRes.stripeError) {
+                    return handleStripeError(res, syncRes.stripeError, "Unable to sync payment status with Stripe");
+                }
+                if (syncRes.errorStatus) {
+                    return res.status(syncRes.errorStatus).json({ message: syncRes.errorMessage });
+                }
+                if (syncRes.ok) {
+                    payment = syncRes.payment;
+                    booking.paymentStatus = "paid";
+                }
             }
         }
 
-        return res.status(200).json({
-            booking: {
-                _id: String(booking._id),
-                status: booking.status,
-                paymentStatus: booking.paymentStatus,
-                totalAmount: booking.totalAmount,
-                pricePerPerson: booking.pricePerPerson,
-                guestCount: booking.guestCount,
-                currency: booking.currency || "USD",
-            },
-            payment: payment || null,
-        });
+        return res.status(200).json(bookingPaymentStatusBody(booking, payment, role));
     } catch (error) {
-        return res.status(500).json({ message: "Failed to fetch booking payment status", error: error.message });
+        if (error?.code === "BOOKING_NOT_ELIGIBLE") {
+            return res.status(409).json({ message: error.message });
+        }
+        return handleStripeError(res, error, "Failed to sync booking payment status");
     }
 }
 
@@ -664,7 +764,11 @@ export async function getMyPayments(req, res) {
         ]);
 
         res.status(200).json({
-            data: await enrichPaymentsForList(payments, { includeCustomer: false, includeManager: true }),
+            data: await enrichPaymentsForList(payments, {
+                includeCustomer: false,
+                includeManager: true,
+                includeCustomerEmail: true,
+            }),
             pagination: {
                 page: paging.page,
                 limit: paging.limit,
@@ -743,7 +847,11 @@ export async function getAdminTransactions(req, res) {
         ]);
 
         res.status(200).json({
-            data: await enrichPaymentsForList(payments, { includeCustomer: true, includeManager: true }),
+            data: await enrichPaymentsForList(payments, {
+                includeCustomer: true,
+                includeManager: true,
+                includeCustomerEmail: true,
+            }),
             pagination: {
                 page: paging.page,
                 limit: paging.limit,
@@ -769,6 +877,7 @@ export async function getAdminTransactionById(req, res) {
         const [enriched] = await enrichPaymentsForList([payment], {
             includeCustomer: true,
             includeManager: true,
+            includeCustomerEmail: true,
         });
         res.status(200).json(enriched);
     } catch (error) {
