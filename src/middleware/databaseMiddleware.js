@@ -1,6 +1,7 @@
 import { connectDB } from "../config/db.js";
 import { ensureBookingIndexes } from "../module/booking/model.js";
 import { ensurePaymentIndexes } from "../module/payment/model.js";
+import { ensureDefaultCategoriesInDB } from "../module/category/model.js";
 
 // Indexes are ensured once per server instance (module-level promise), not on
 // every request — important for serverless invocations where app.js and the
@@ -14,6 +15,9 @@ export async function databaseMiddleware(req, res, next) {
             indexesPromise = Promise.all([
                 ensureBookingIndexes(),
                 ensurePaymentIndexes(),
+                // System default categories (idempotent) — runs before any
+                // module route, so listing/creation always see them.
+                ensureDefaultCategoriesInDB(),
             ]).catch((error) => {
                 // Allow a later request to retry instead of caching a failure forever.
                 indexesPromise = undefined;
