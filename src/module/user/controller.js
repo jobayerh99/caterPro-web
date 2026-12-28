@@ -155,6 +155,7 @@ function toPublicProfile(user) {
         businessDescription: user.businessDescription || "",
         businessAddress: user.businessAddress || "",
         businessImage: user.businessImage || "",
+        googleImage: user.googleImage || "",
         isActive: user.isActive !== false,
         createdAt: user.createdAt,
     };
@@ -212,6 +213,29 @@ export async function updateMyProfile(req, res) {
                     return res.status(400).json({ message: `${field} must be a valid image URL` });
                 }
                 updateData[field] = body[field].trim();
+            }
+        }
+
+        // Avatar precedence: `image` is the single effective-avatar field.
+        // When a custom image replaces a Google OAuth picture, preserve the
+        // Google URL in `googleImage`; clearing the custom image restores it
+        // as the fallback. Editing other fields never touches `image` unless
+        // the client explicitly sends it.
+        if (body.image !== undefined && typeof body.image === "string") {
+            const userId = req.user.sub || req.user.id;
+            const currentUser = await getUserByIdFromDB(userId);
+            if (!currentUser) {
+                return res.status(404).json({ message: "User not found" });
+            }
+            const newImage = body.image.trim();
+            const isGoogleImage = (url) => {
+                try { return new URL(url).hostname.endsWith("googleusercontent.com"); } catch { return false; }
+            };
+            if (newImage === "" && currentUser.googleImage) {
+                updateData.image = currentUser.googleImage;
+                updateData.googleImage = "";
+            } else if (newImage !== "" && newImage !== currentUser.image && isGoogleImage(currentUser.image || "")) {
+                updateData.googleImage = currentUser.image;
             }
         }
 
