@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { GoogleGenAI } from "@google/genai";
 import { getCandidatePackagesFromDB } from "./model.js";
 import { getManagerIdsFromDB } from "../package/model.js";
@@ -11,8 +12,11 @@ const MAX_HISTORY_ITEMS = 12;
 const MAX_HISTORY_CONTENT_LENGTH = 2000;
 const CANDIDATE_LIMIT = 12;
 const MAX_RECOMMENDATIONS = 4;
-const GEMINI_TIMEOUT_MS = 60000;
-const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash";
+const GEMINI_TIMEOUT_MS = 45000;
+// Measured 2026-12-28 with the live key: gemini-3.1-flash-lite answered in
+// ~1s, while the previously configured gemini-3.8-flash took 21–127s per call
+// (the production timeout's root cause). Env GEMINI_MODEL still overrides.
+const DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite";
 
 const STOPWORDS = new Set([
     "the", "and", "for", "with", "please", "want", "need", "looking", "recommend",
@@ -168,13 +172,96 @@ OUTPUT FORMAT: Respond with JSON only, exactly:
 {"reply": "<your reply text>", "recommendedPackageIds": ["<_id>", ...]}
 recommendedPackageIds must contain at most 4 ids, each copied exactly from PROVIDED PACKAGES, most suitable first. Use [] when no package clearly fits.`;
 
+// --- Deterministic FAQ fast path ---
+// Known platform-rule questions are answered server-side from the verified
+// CaterPro business rules (Phases 6/9) without any Gemini call, database
+// query, or package context — instant and impossible to hallucinate policy.
+// Matching is explicit intents on the latest user message only; anything
+// else falls through to the grounded Gemini flow below.
+const FAQ_ANSWERS = {
+    partialPayment:
+        "No. CaterPro does not accept advance or partial payments, deposits, or installments. You pay the full booking amount online only after the Catering Manager marks your event Completed.",
+    paymentTiming:
+        "You can pay only after your event has been marked Completed. CaterPro requires full payment of the booking amount. Advance and partial payments are not supported.",
+    bookingProcess:
+        "To book: browse packages on the Packages page, open a package and choose Book, then submit the booking form (event type, date, location, guest count, and special instructions). The backend calculates the total from the package price per person and your guest count, and your request starts as Pending. The assigned Catering Manager then accepts (Confirmed) or rejects it.",
+    managerDecision:
+        "The Catering Manager assigned to your booking reviews your Pending request and either accepts it (status becomes Confirmed) or rejects it. You can track the result under your bookings dashboard.",
+    lifecycle:
+        "After a booking is Confirmed, the Catering Manager moves it through Preparation, then In Progress, and finally Completed. Payment unlocks only when the event reaches Completed — then you pay the full booking amount online.",
+    cancellation:
+        "You can cancel a booking yourself only while its status is Pending, from the booking details page. Once the manager has Confirmed it, it can no longer be cancelled from your dashboard.",
+};
+
+function matchFaq(message) {
+    const t = ` ${String(message || "").toLowerCase()} `;
+    const payWord = /\b(pay|pays|paying|payment|payments|paid)\b/;
+    // Advance/partial/deposit questions first (they also contain "pay").
+    if (/\b(advance|partial|installments?|instalments?|deposit)\b/.test(t) && payWord.test(t)) return "partialPayment";
+    if (/(50\s?%|half)\b[^.]{0,40}\b(now|later|rest|first|upfront)\b/.test(t) && payWord.test(t)) return "partialPayment";
+    // When/how to pay, full-payment questions.
+    if (
+        (/\bwhen\b[^.]{0,60}\b(pay|payment)\b/.test(t) && !/\bwhen\b[^.]{0,20}\b(event|wedding|party|venue)\b/.test(t)) ||
+        /\bpay(ment)?\b[^.]{0,60}\b(completed|complete|after|before)\b/.test(t) ||
+        /\b(can|should|must|do) (i|we) pay\b/.test(t) ||
+        /\bhow (do|can) (i|we) pay\b/.test(t) ||
+        /\bfull (payment|amount)\b[^.]{0,40}\bpay\b/.test(t) ||
+        /\bcomplete (the |my )?payment\b/.test(t) ||
+        (/পেমেন্ট/.test(t) && /(কখন|করব|করতে|পে)/.test(t))
+    ) {
+        return "paymentTiming";
+    }
+    // Manager accept/reject.
+    if (/\bmanager\b[^.]{0,50}\b(accept|reject|confirm|approve|decline)\b/.test(t) || /\b(accept|reject)s?\b[^.]{0,40}\b(booking|request)\b/.test(t)) {
+        return "managerDecision";
+    }
+    // Cancellation.
+    if (/\bcancel/.test(t) && /\b(booking|request|order|event|reservation|policy|how|can i)\b/.test(t)) {
+        return "cancellation";
+    }
+    // Event lifecycle/progress.
+    if (/\b(event progress|booking lifecycle|preparation|in progress)\b/.test(t) || /\bwhat\b[^.]{0,40}\b(status|stages?|progress)\b[^.]{0,30}\b(mean|means)\b/.test(t)) {
+        return "lifecycle";
+    }
+    // How booking works.
+    if (
+        /\bhow (do|can|to)\b[^.]{0,40}\bbook\b/.test(t) ||
+        /\bbooking (process|steps|procedure)\b/.test(t) ||
+        /\bhow\b[^.]{0,40}\b(submit|request|make)\b[^.]{0,30}\bbooking\b/.test(t)
+    ) {
+        return "bookingProcess";
+    }
+    return null;
+}
+
+function logAssistant(fields) {
+    // Structured, secret-free diagnostics (requestId correlates Vercel logs).
+    console.log(JSON.stringify({ service: "caterpro-assistant", ...fields }));
+}
+
 export async function chatWithAssistant(req, res) {
+    const requestId = randomUUID();
+    const startedAt = Date.now();
+    res.setHeader("x-request-id", requestId);
     try {
         const validated = validateChatBody(req.body);
         if (validated.error) {
+            logAssistant({ event: "assistant_rejected", requestId, reason: "validation", durationMs: Date.now() - startedAt });
             return res.status(400).json({ message: validated.error });
         }
         const { message, history } = validated;
+
+        // --- FAQ fast path: deterministic platform rules, no Gemini/DB call ---
+        // (Authentication, when enabled, already ran in route middleware.)
+        const faqIntent = matchFaq(message);
+        if (faqIntent) {
+            logAssistant({ event: "assistant_faq", requestId, intent: faqIntent, durationMs: Date.now() - startedAt });
+            return res.status(200).json({ reply: FAQ_ANSWERS[faqIntent], recommendations: [] });
+        }
+
+        // Fail fast on missing Gemini configuration (503) before any DB work.
+        const ai = getGeminiClient();
+        const dbStartedAt = Date.now();
 
         // --- Retrieve grounded package context (public visibility, bounded) ---
         // Visibility mirrors the public package APIs: available package +
@@ -189,9 +276,6 @@ export async function chatWithAssistant(req, res) {
             managerId: { $in: managerIds },
             categoryId: { $in: [...categoryById.keys()] },
         };
-
-        // Fail fast on missing Gemini configuration (503) before any DB work.
-        const ai = getGeminiClient();
 
         const conversationText = [...history.map((h) => h.content), message].join("\n");
         const guestCount = extractGuestCount(conversationText);
@@ -261,6 +345,8 @@ export async function chatWithAssistant(req, res) {
             }
         }
 
+        const dbDurationMs = Date.now() - dbStartedAt;
+
         // Annotate with backend-calculated estimates; strip to public fields
         // and truncate free text before anything goes to the model.
         const annotated = candidates.map((pkg) => {
@@ -296,6 +382,8 @@ export async function chatWithAssistant(req, res) {
 
         // --- Gemini (server-side, timeout-bounded) ---
         const model = (process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
+        const geminiStartedAt = Date.now();
+        logAssistant({ event: "assistant_gemini_start", requestId, model, candidates: candidates.length, dbDurationMs });
         const contents = [
             ...history.map((item) => ({
                 role: item.role === "assistant" ? "model" : "user",
@@ -319,8 +407,8 @@ export async function chatWithAssistant(req, res) {
                 responseMimeType: "application/json",
                 maxOutputTokens: 900,
                 temperature: 0.2,
-                // No deep thinking needed for grounded FAQ/recommendations; keeps latency down.
-                thinkingConfig: { thinkingBudget: 0 },
+                // No thinkingConfig: thinkingBudget 0 is rejected (400) by some
+                // lite models; model choice (fast default) controls latency.
             },
         });
         const timeoutPromise = new Promise((_, reject) => {
@@ -332,12 +420,20 @@ export async function chatWithAssistant(req, res) {
         try {
             result = await Promise.race([geminiPromise, timeoutPromise]);
         } catch (err) {
+            const geminiDurationMs = Date.now() - geminiStartedAt;
             if (err?.code === "GEMINI_TIMEOUT") {
+                logAssistant({ event: "assistant_gemini_error", requestId, model, category: "timeout", dbDurationMs, geminiDurationMs, totalDurationMs: Date.now() - startedAt });
                 return res.status(504).json({ message: "Assistant took too long to respond. Please try again." });
             }
-            console.error("Gemini request failed:", err?.message || "unknown error");
+            const status = typeof err?.status === "number" ? err.status : null;
+            if (status === 429) {
+                logAssistant({ event: "assistant_gemini_error", requestId, model, category: "rate_limited", providerStatus: 429, dbDurationMs, geminiDurationMs, totalDurationMs: Date.now() - startedAt });
+                return res.status(429).json({ message: "Assistant is busy right now. Please try again in a moment." });
+            }
+            logAssistant({ event: "assistant_gemini_error", requestId, model, category: "provider_error", providerStatus: status, dbDurationMs, geminiDurationMs, totalDurationMs: Date.now() - startedAt });
             return res.status(502).json({ message: "Assistant is temporarily unavailable. Please try again." });
         }
+        const geminiDurationMs = Date.now() - geminiStartedAt;
 
         const { reply, recommendedPackageIds } = parseModelOutput(extractResponseText(result));
 
@@ -364,15 +460,17 @@ export async function chatWithAssistant(req, res) {
             });
         }
 
+        logAssistant({ event: "assistant_response", requestId, model, recommendations: recommendations.length, dbDurationMs, geminiDurationMs, totalDurationMs: Date.now() - startedAt });
         return res.status(200).json({
             reply: reply || "I could not generate a reply. Please try again.",
             recommendations,
         });
     } catch (error) {
         if (error?.statusCode) {
+            logAssistant({ event: "assistant_error", requestId, category: "config", status: error.statusCode, totalDurationMs: Date.now() - startedAt });
             return res.status(error.statusCode).json({ message: error.message });
         }
-        console.error("Assistant chat failed:", error?.message || "unknown error");
+        logAssistant({ event: "assistant_error", requestId, category: "internal", totalDurationMs: Date.now() - startedAt });
         return res.status(500).json({ message: "Assistant is temporarily unavailable. Please try again." });
     }
 }
