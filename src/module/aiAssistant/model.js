@@ -9,7 +9,7 @@ function packageCollection() {
 // data never leave MongoDB for this query. Visibility (available package +
 // active category + eligible manager) is enforced by the caller's filter,
 // built from the same sets the public package APIs use.
-export function getCandidatePackagesFromDB(filter, limit) {
+export function getCandidatePackagesFromDB(filter, limit, sort = { createdAt: -1, _id: -1 }) {
     return packageCollection()
         .find(filter, {
             projection: {
@@ -24,7 +24,7 @@ export function getCandidatePackagesFromDB(filter, limit) {
                 additionalInfo: 1,
             },
         })
-        .sort({ createdAt: -1, _id: -1 })
+        .sort(sort)
         .limit(limit)
         .toArray();
 }

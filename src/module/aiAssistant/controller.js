@@ -11,8 +11,8 @@ const MAX_HISTORY_ITEMS = 12;
 const MAX_HISTORY_CONTENT_LENGTH = 2000;
 const CANDIDATE_LIMIT = 12;
 const MAX_RECOMMENDATIONS = 4;
-const GEMINI_TIMEOUT_MS = 30000;
-const DEFAULT_GEMINI_MODEL = "gemini-3.8-flash";
+const GEMINI_TIMEOUT_MS = 60000;
+const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash";
 
 const STOPWORDS = new Set([
     "the", "and", "for", "with", "please", "want", "need", "looking", "recommend",
@@ -190,29 +190,75 @@ export async function chatWithAssistant(req, res) {
             categoryId: { $in: [...categoryById.keys()] },
         };
 
+        // Fail fast on missing Gemini configuration (503) before any DB work.
+        const ai = getGeminiClient();
+
         const conversationText = [...history.map((h) => h.content), message].join("\n");
         const guestCount = extractGuestCount(conversationText);
         const budget = extractBudget(conversationText);
+        // "…$30 per person" is a per-person budget, not a total budget.
+        const budgetIsPerPerson = /\bper\s+(person|guest)\b/i.test(conversationText);
         const keywords = extractKeywords(conversationText);
 
-        let candidates = [];
+        // Bounded candidate sets, most relevant first: keyword matches, then
+        // packages that fit the stated budget/guest count in the database,
+        // then the newest public packages as a fallback. Sets are merged and
+        // capped — the whole collection is never sent to Gemini.
+        const candidateQueries = [];
         if (keywords.length) {
-            const searchFilter = {
-                ...visibilityFilter,
-                $or: keywords.flatMap((kw) => {
-                    const pattern = new RegExp(escapeRegExp(kw), "i");
-                    return [
-                        { name: pattern },
-                        { description: pattern },
-                        { "menuItems.name": pattern },
-                        { "menuItems.foodCategory": pattern },
-                    ];
-                }),
-            };
-            candidates = await getCandidatePackagesFromDB(searchFilter, CANDIDATE_LIMIT);
+            candidateQueries.push({
+                filter: {
+                    ...visibilityFilter,
+                    $or: keywords.flatMap((kw) => {
+                        const pattern = new RegExp(escapeRegExp(kw), "i");
+                        return [
+                            { name: pattern },
+                            { description: pattern },
+                            { "menuItems.name": pattern },
+                            { "menuItems.foodCategory": pattern },
+                        ];
+                    }),
+                },
+            });
         }
-        if (!candidates.length) {
-            candidates = await getCandidatePackagesFromDB(visibilityFilter, CANDIDATE_LIMIT);
+        if (budget && budgetIsPerPerson) {
+            candidateQueries.push({
+                filter: { ...visibilityFilter, pricePerPerson: { $lte: budget } },
+                sort: { pricePerPerson: 1, _id: 1 },
+            });
+        } else if (budget && guestCount) {
+            candidateQueries.push({
+                filter: {
+                    ...visibilityFilter,
+                    pricePerPerson: { $lte: budget / guestCount },
+                    minGuestCount: { $lte: guestCount },
+                },
+                sort: { pricePerPerson: 1, _id: 1 },
+            });
+        }
+        if (guestCount) {
+            candidateQueries.push({
+                filter: { ...visibilityFilter, minGuestCount: { $lte: guestCount } },
+            });
+        }
+        candidateQueries.push({ filter: visibilityFilter });
+
+        const candidates = [];
+        const seenCandidateIds = new Set();
+        for (const query of candidateQueries) {
+            if (candidates.length >= CANDIDATE_LIMIT) break;
+            const results = await getCandidatePackagesFromDB(
+                query.filter,
+                CANDIDATE_LIMIT,
+                query.sort
+            );
+            for (const pkg of results) {
+                const id = String(pkg._id);
+                if (seenCandidateIds.has(id)) continue;
+                seenCandidateIds.add(id);
+                candidates.push(pkg);
+                if (candidates.length >= CANDIDATE_LIMIT) break;
+            }
         }
 
         // Annotate with backend-calculated estimates; strip to public fields
@@ -238,12 +284,17 @@ export async function chatWithAssistant(req, res) {
                 estimatedTotal,
                 fitsMinimumGuests:
                     guestCount && typeof pkg.minGuestCount === "number" ? guestCount >= pkg.minGuestCount : null,
-                withinBudget: budget && estimatedTotal !== null ? estimatedTotal <= budget : null,
+                withinBudget:
+                    budget && budgetIsPerPerson && typeof pkg.pricePerPerson === "number"
+                        ? pkg.pricePerPerson <= budget
+                        : budget && estimatedTotal !== null
+                          ? estimatedTotal <= budget
+                          : null,
+                budgetIsPerPerson: budget ? budgetIsPerPerson : null,
             };
         });
 
         // --- Gemini (server-side, timeout-bounded) ---
-        const ai = getGeminiClient();
         const model = (process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL).trim() || DEFAULT_GEMINI_MODEL;
         const contents = [
             ...history.map((item) => ({
@@ -268,6 +319,8 @@ export async function chatWithAssistant(req, res) {
                 responseMimeType: "application/json",
                 maxOutputTokens: 900,
                 temperature: 0.2,
+                // No deep thinking needed for grounded FAQ/recommendations; keeps latency down.
+                thinkingConfig: { thinkingBudget: 0 },
             },
         });
         const timeoutPromise = new Promise((_, reject) => {
