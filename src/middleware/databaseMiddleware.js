@@ -2,11 +2,25 @@ import { connectDB } from "../config/db.js";
 import { ensureBookingIndexes } from "../module/booking/model.js";
 import { ensurePaymentIndexes } from "../module/payment/model.js";
 
+// Indexes are ensured once per server instance (module-level promise), not on
+// every request — important for serverless invocations where app.js and the
+// MongoClient are reused across requests but per-request DDL would be wasteful.
+let indexesPromise;
+
 export async function databaseMiddleware(req, res, next) {
     try {
         await connectDB();
-        // Idempotent index creation for bookings and payments collections.
-        await Promise.all([ensureBookingIndexes(), ensurePaymentIndexes()]);
+        if (!indexesPromise) {
+            indexesPromise = Promise.all([
+                ensureBookingIndexes(),
+                ensurePaymentIndexes(),
+            ]).catch((error) => {
+                // Allow a later request to retry instead of caching a failure forever.
+                indexesPromise = undefined;
+                throw error;
+            });
+        }
+        await indexesPromise;
         next();
     } catch (error) {
         console.error("MongoDB connection error:", error);

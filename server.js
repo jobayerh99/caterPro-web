@@ -5,11 +5,10 @@ import { connectDB } from "./src/config/db.js";
 const PORT = process.env.PORT || 5000;
 
 // Local development: connect to MongoDB before starting the HTTP server.
-// On a serverless platform, the platform uses the exported Express app.
-if (process.env.VERCEL) {
-  await connectDB()
-}
-else {
+// On Vercel, the platform invokes the exported Express app per request and
+// databaseMiddleware lazily connects via the cached connectDB() promise —
+// no import-time connection is attempted, so a cold start never fails at load.
+if (!process.env.VERCEL) {
   connectDB()
     .then(() => {
       app.listen(PORT, () => {
