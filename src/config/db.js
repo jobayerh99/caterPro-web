@@ -13,7 +13,15 @@ export async function connectDB() {
     }
 
     if (!connectionPromise) {
-        client = new MongoClient(process.env.MONGODB_URI);
+        // Fail fast on server selection (recoverable, promise resets below)
+        // instead of hanging 30s and risking a permanently closed topology
+        // on frozen serverless instances.
+        client = new MongoClient(process.env.MONGODB_URI, {
+            serverSelectionTimeoutMS: 5000,
+            connectTimeoutMS: 5000,
+            socketTimeoutMS: 15000,
+            maxPoolSize: 10,
+        });
 
         connectionPromise = client
             .connect()
